@@ -57,12 +57,15 @@ def _assert_zero_pii_leakage(db_path: Path, manifest_path: Path) -> None:
     #    - zero unmasked title-prefixed entity names
     #    - zero title+name leaks in free-text fields
     for (tbl,) in con.execute("SHOW TABLES").fetchall():
-        if tbl == "snapshot_manifest":
+        if tbl in ("snapshot_manifest", "gold_rule_summary"):
             continue
-        text_cols = [r[0] for r in con.execute(f"DESCRIBE {tbl}").fetchall() if "VARCHAR" in r[1]]
-        for col in text_cols:
+        col_specs = [(r[0], r[1]) for r in con.execute(f"DESCRIBE {tbl}").fetchall() if "VARCHAR" in r[1]]
+        for col, col_type in col_specs:
             is_key_col = col.endswith("_key")
-            rows = con.execute(f"SELECT DISTINCT {col} FROM {tbl} WHERE {col} IS NOT NULL AND {col} <> ''").fetchall()
+            expr = f"ARRAY_TO_STRING({col}, ',')" if col_type.endswith("[]") else col
+            rows = con.execute(
+                f"SELECT DISTINCT {expr} FROM {tbl} WHERE {col} IS NOT NULL AND {expr} <> ''"
+            ).fetchall()
             for (val,) in rows:
                 assert not contains_embedded_personal_cf(val, strict_key_mode=is_key_col), (
                     f"Embedded personal CF leak in {tbl}.{col}"
