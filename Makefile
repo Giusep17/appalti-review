@@ -1,4 +1,4 @@
-.PHONY: help setup init-salt lint test ingest-march ingest-2024 lineage rules-march rules-2024 seed-dry-run verify-m1 verify-m2 verify-m3
+.PHONY: help setup init-salt check-node lint test ingest-march ingest-2024 lineage rules-march rules-2024 seed-dry-run verify-m1 verify-m2 verify-m3 verify
 
 PYTHON ?= .venv/bin/python
 PYTEST ?= .venv/bin/pytest
@@ -10,17 +10,19 @@ help:
 	@echo "Targets:"
 	@echo "  setup         Create .venv and install offline pipeline dependencies"
 	@echo "  init-salt     Generate persistent gitignored .local/hmac_salt (never commit)"
+	@echo "  check-node    Verify Node 24.x is active on PATH"
 	@echo "  ingest-march  Build March 2024 (N=1 regression fixture) silver snapshot"
 	@echo "  ingest-2024   Build full-year 2024 (N=12) silver snapshot"
 	@echo "  lineage       Run M2 counts-only delta lineage demo (parent-base guard + regen log)"
 	@echo "  rules-march   Evaluate M3 red-flag rules on March 2024 regression fixture"
 	@echo "  rules-2024    Evaluate M3 red-flag rules on full-year 2024 Lombardia snapshot"
 	@echo "  seed-dry-run  Export PII-verified Postgres seed bundle to data/pg_seed_dry_run"
-	@echo "  test          Run pytest suite (unit + integration if built snapshots exist)"
+	@echo "  test          Run full pytest suite"
 	@echo "  lint          Run ruff check"
-	@echo "  verify-m1     Run ingest-march, ingest-2024, lint, and full pytest"
-	@echo "  verify-m2     Run lineage, lint, and full pytest"
-	@echo "  verify-m3     Run rules-march, rules-2024, seed-dry-run, lint, and full pytest"
+	@echo "  verify-m1     Run M1 ingest + lint + M1 tests only"
+	@echo "  verify-m2     Run M2 lineage + lint + M2 tests only"
+	@echo "  verify-m3     Run M3 rules + seed-dry-run + lint + M3 tests only"
+	@echo "  verify        Full ordered verification: check-node -> ingest -> lineage -> rules -> seed-dry-run -> lint -> test"
 
 setup:
 	python3 -m venv .venv
@@ -30,6 +32,14 @@ setup:
 init-salt:
 	mkdir -p .local
 	test -f .local/hmac_salt || (openssl rand -hex 32 > .local/hmac_salt && chmod 600 .local/hmac_salt)
+
+check-node:
+	@ver="$$(node -v 2>/dev/null || true)"; \
+	case "$$ver" in \
+		v24.*) echo "Node check OK: $$ver" ;; \
+		"") echo "ERROR: node not found on PATH (required: Node 24.x). Install Node 24 or ensure it is on PATH." >&2; exit 1 ;; \
+		*) echo "ERROR: Node 24.x required, found $$ver. Switch to Node 24.x before running make verify." >&2; exit 1 ;; \
+	esac
 
 ingest-march:
 	$(PYTHON) -m pipeline.build_snapshot \
@@ -74,8 +84,13 @@ lint:
 test:
 	$(PYTEST)
 
-verify-m1: ingest-march ingest-2024 lint test
+verify-m1: ingest-march ingest-2024 lint
+	$(PYTEST) tests/test_pii.py tests/test_ingest_synthetic.py tests/test_snapshot_integration.py
 
-verify-m2: lineage lint test
+verify-m2: lineage lint
+	$(PYTEST) tests/test_lineage.py
 
-verify-m3: rules-march rules-2024 seed-dry-run lint test
+verify-m3: rules-march rules-2024 seed-dry-run lint
+	$(PYTEST) tests/test_rules.py
+
+verify: check-node ingest-march ingest-2024 lineage rules-march rules-2024 seed-dry-run lint test

@@ -16,12 +16,12 @@ Mixing direct awards with competitive procedures breaks bidder-count and bidding
 | **`COMPETITIVE`** | All non-direct procedures (`2,859` `PROCEDURA APERTA`, `133` `PROCEDURA RISTRETTA`, plus negotiated/multi-phase/dialogue tenders) | `8,681` (`11.4%`) | `5,934` | `634` | `C1` *(base-rate attribute)*, `C2` *(hidden in UI)*, `C3` *(Open/Restricted only)*, `E1` |
 
 ### Deterministic Triage Queue Ordering (Co-Occurrence First)
-Single-offer competitive tenders (`C1`, `48.7%` base rate) and isolated near-cap direct awards (`D1`, `2.85%` base rate) are weak in isolation. The queue orders tenders deterministically with zero opaque weights:
-1. **`total_triage_signals` DESC** = `(independent CIG flags: C3, E1)` + `(independent buyer/pair flags: D1_BUYER_BUNCHING, D2A_ROTATION_VERIFIED_CPV, D3_CONCENTRATION)` + `(+1 co-occurrence when non-structural C1 coincides with >=1 primary flag)`. Isolated `C1` stays at `0` signals (`2,737` tenders in 2024 do not flood the queue).
-2. **`secondary_flag_count` DESC** (`D2B_REPEAT_CPV_UNAVAILABLE`).
+Single-offer competitive tenders (`C1`, `48.7%` base rate), isolated near-cap direct awards (`D1`, `2.85%` base rate), and non-consecutive repeat suppliers (`D2` repeat attribute) are weak in isolation. The queue orders tenders deterministically with zero opaque weights:
+1. **`total_triage_signals` DESC** = `(primary CIG flags: C3 Strong/Moderate/Decile, E1)` + `(primary buyer/pair flags: D1_BUYER_BUNCHING, D2A_ROTATION_VERIFIED_CPV [consecutive], D3_CONCENTRATION)` + `(+1 co-occurrence when non-structural C1 coincides with >=1 primary flag)`. Isolated `C1` (`2,776` tenders) and non-consecutive repeat suppliers (`D2_REPEAT_SUPPLIER_ATTR`) stay at `0` signals and do not flood the queue.
+2. **`secondary_flag_count` DESC** (`D2B_REPEAT_CPV_UNAVAILABLE` consecutive placeholder CPV, and `C3` `WEAK` `25–29d` below-30-day reference windows within plausible publication lag).
 3. **Contract value** (`COALESCE(importo_aggiudicazione, importo_lotto, 0)` DESC), then `cig` ASC.
 
-**Full-year 2024 queue distribution (`76,485` tenders):** `8` tenders with `>= 3` signals, `305` with `2` signals (`147` featuring `C1` co-occurring with `C3`/`E1`), `7,678` with `1` signal, `2,737` isolated `C1`-only (kept at `0` signals), and `569` `SOURCE_CONFLICT_FALSE_SINGLE_BID` dismissal candidates.
+**Full-year 2024 queue distribution (`76,485` tenders):** `7` tenders with `>= 3` signals, `166` with `2` signals (`109` featuring `C1` co-occurring with a primary flag), `3,153` with `1` signal (down `59%` from `7,678` after restricting D2 to Art. 49 consecutive awards), `1,207` secondary-only (`D2-B` consecutive or `C3` weak `25–29d`), `2,776` isolated `C1`-only (kept at `0` signals), `9,204` repeat-supplier attribute CIGs, and `569` `SOURCE_CONFLICT_FALSE_SINGLE_BID` dismissal candidates.
 
 ---
 
@@ -30,12 +30,12 @@ Single-offer competitive tenders (`C1`, `48.7%` base rate) and isolated near-cap
 | ID | Indicator | UI Role | Full-Year 2024 (`N=12`, Primary Reference) | March 2024 (`N=1` Fixture) |
 |---|---|---|---|---|
 | **D1** | Near-Cap Direct Awards (Art. 50) | **Buyer-level pattern** *(+ CIG badge)* | **CIG base rate: `1,510 / 53,000` (`2.85%`)** (`1,065` in `[95%,100%)`, `238` over-cap); **Buyer pattern: `64 / 2,055` buyers (`382` CIGs)** `>= 3` awards, `>= 2` near-cap, `>= 10%` share (`>= 3.5×` base rate) | `78 / 2,574` (`3.03%`); `10` buyers (`21` CIGs) |
-| **D2-A** | Rotation — Verified CPV (Art. 49) | **Primary flag** | **`6,593 / 34,293` (`19.23%`)** across **`2,741` pairs** (`1,390` CIGs `< €5k` exempt) | `41 / 437` (`9.38%`), `19` pairs |
-| **D2-B** | Repeat Direct — Placeholder CPV `99999999` | **Secondary flag** (`CPV_UNAVAILABLE`) | **`3,638 / 17,317` (`21.01%`)** across **`1,529` pairs** (CPV `99999999` drops from `81.7%` in Mar to `33.6%` full-year) | `284 / 2,044` (`13.89%`), `126` pairs |
+| **D2-A** | Consecutive Rotation — Verified 3-Digit CPV (Art. 49) | **Primary flag** *(repeat supplier = attribute)* | **Consecutive: `1,937 / 34,293` (`5.65%`)** across **`1,540` pairs** (`1,883 / 5.49%` at 2-digit div; `1,390` CIGs `< €5k` exempt). Repeat-supplier attribute: `5,566` CIGs (`16.23%`, `2,345` pairs) | Consecutive `11 / 437` (`2.52%`), `11` pairs; repeat attr `30` CIGs |
+| **D2-B** | Consecutive Direct — Placeholder CPV `99999999` | **Secondary flag** (`CPV_UNAVAILABLE`) | **Consecutive: `1,092 / 17,317` (`6.31%`)** across **`891` pairs** (by `oggetto_principale_contratto`). Repeat-supplier attribute: `3,638` CIGs (`21.01%`, `1,529` pairs) | Consecutive `117 / 2,044` (`5.72%`), `101` pairs; repeat attr `268` CIGs |
 | **D3** | Buyer–Supplier Concentration (Direct) | **Primary flag** | **`204 / 53,000` (`0.38%`)** CIGs; **`83 / 1,907` (`4.35%`)** buyers `>= 3` awards (`64 / 1,739` at `>= 5`) | `95 / 2,574` (`3.69%`); `34 / 276` buyers |
 | **C1** | Single Offer Received *(flipped source of truth)* | **Base-rate attribute** *(co-occurrence signal)* | **`2,890 / 5,934` (`48.70%`)** (`2,824` consortium-aware `part_offers = 1` + `66` `n_amm = 1` fallback): **`1,528`** `CORROBORATED`, **`1,278`** **`SINGLE_SOURCE`**, **`81`** `SOURCE_CONFLICT`, `10` zero-admitted; **`569`** false `n_off = 1` calls prevented (`467` corroborated by `n_amm >= 2`) | `200 / 417` (`198` `part_offers = 1`, `69` corroborated, `124` `SINGLE_SOURCE`, `53` false `n_off = 1` prevented) |
 | **C2** | All-But-One Excluded (`numero_offerte_escluse`) | **Hidden from UI** *(offline only)* | **`0 / 5,934` (`0.00%`)** (`12 / 5,934 = 0.20%` non-null; `0` rows `>= 1`) | `0 / 417` (`0.00%`; `1 / 417` non-null) |
-| **C3** | Short Bidding Window (Open/Restricted ONLY) | **Primary flag** | **Statutory (Above EU `< 30d`): `284 / 1,614` (`17.60%`)** (`31` `< 15d`); **Decile (`<= p10`, Open `20d` / Restr `6d`): `295 / 2,793` (`10.56%`)**; union **`491`** (`117` `<= 0d` date anomalies excluded) | Statutory `15 / 152` (`9.87%`); Decile `25 / 235` (`10.64%`, `p10 = 28d`) |
+| **C3** | Short Bidding Window (Open/Restricted ONLY) | **Primary flag** *(tiers: Strong/Mod primary, Weak secondary)* | **Above-EU (procedure total value): `2,219` (`2,197` pos windows)**; **Below 30-day reference: `384 / 2,197` (`17.48%`)** — **`66` Strong (`< 15d`)**, **`167` Moderate (`15–24d`)**, **`151` Weak (`25–29d`)**; **Decile (`<= p10`, Open `20d` / Restr `6d`): `295 / 2,793` (`10.56%`)**; primary union **`379`** / all tiers union **`530`** (`117` `<= 0d` anomalies excluded) | Above-EU `225` (`222` pos); Below 30d ref `22` (`2` Strong / `11` Mod / `9` Weak); Decile `25 / 235` (`10.64%`, `p10 = 28d`) |
 | **E1** | Post-Award Variants | **Execution flag** | **`495 / 76,485` (`0.65%`)** (`495 / 72,612 = 0.68%` awarded), `541` variants (`38` multi-variant CIGs) | `27 / 4,647` (`0.58%`), `31` variants (`3` multi-variant) |
 
 ---
@@ -59,16 +59,17 @@ Single-offer competitive tenders (`C1`, `48.7%` base rate) and isolated near-cap
 
 ---
 
-### Flag D2 — Repeated Direct Awards / Rotation Check (Art. 49)
-- **Legal basis:** **Art. 49, D.Lgs. 36/2023** (*principio di rotazione*); **Art. 49, c. 6** explicitly permits derogation for direct awards **under `€5,000`** (`1,390` CIGs exempt in 2024).
-- **Rule definition:** Within `DIRECT_STANDALONE` with `importo_lotto >= €5,000`, require **`>= 2` distinct `numero_gara`** (fallback `cig` when empty) for the same `(buyer_key, supplier_key)`:
-  - **D2-A (Verified CPV):** `cod_cpv <> '' AND cod_cpv <> '99999999'`, grouped by `(buyer_key, supplier_key, cpv_division)` → **`6,593 / 34,293` (`19.23%`)**, `2,741` pairs.
-  - **D2-B (`CPV_UNAVAILABLE`):** `cod_cpv = '99999999'` or empty, grouped by `(buyer_key, supplier_key, oggetto_principale_contratto)` → **`3,638 / 17,317` (`21.01%`)**, `1,529` pairs (secondary cue requiring object-text verification).
-- **Neutral Example CIGs (D2-A verified CPV, 11-digit entities only):**
-  1. **`B0D6CF8862` / `B0E49E8B2B` / `B0E4A65255` / `B0D743B67B`** — Urban public-transit operator → single rolling-stock supplier | CPV div `34` | `4` distinct direct awards (`€366.9k` in March alone).
-  2. **`B0C3F9848B` / `B0C4089B6A` / `B0C41B0EDA`** — Municipality → single energy supplier | CPV div `09` (electricity/heating) | `3` distinct direct awards (`€281.1k`).
-  3. **`B0B1561C4C` / `B1093B12E9`** — Municipal multi-service company → single insurance intermediary | CPV div `66` (insurance services) | `2` distinct direct awards (`€97.4k`).
-- **Primary benign explanation:** Motivated derogation under Art. 49, c. 4 due to market structure and lack of effective alternatives (e.g., proprietary OEM rolling-stock parts), distinct value bands established by internal buyer regulations (Art. 49, c. 3), or genuinely distinct sub-categories sharing a broad 2-digit CPV division.
+### Flag D2 — Consecutive Direct Awards / Rotation Check (Art. 49)
+- **Legal basis:** **Art. 49, D.Lgs. 36/2023** (*principio di rotazione* — prohibits re-awarding to the *outgoing contractor* in two **consecutive** awards within the same commodity/service/works category); **Art. 49, c. 6** explicitly permits derogation for direct awards **under `€5,000`** (`1,390` CIGs exempt in 2024).
+- **Rule definition:** Within `DIRECT_STANDALONE` with `importo_lotto >= €5,000`, collapse procedures by `gara_key = COALESCE(NULLIF(numero_gara, ''), cig)` ordered chronologically (`COALESCE(data_pubblicazione, data_aggiudicazione_definitiva)` ASC, `cig` ASC) within `(buyer_key, category)` and **flag ONLY when the immediately preceding distinct procedure in the same category went to the same supplier**:
+  - **D2-A (Verified CPV — 3-digit CPV group `LEFT(cod_cpv, 3)`):** `cod_cpv <> '' AND cod_cpv <> '99999999'` → **`1,937 / 34,293` (`5.65%`)** across **`1,540` pairs** (vs. `1,883` / `5.49%` at 2-digit CPV division — 3-digit grouping is slightly higher and more faithful to Art. 49 because unrelated sub-sectors within a broad 2-digit division no longer break consecutive chains).
+  - **D2-B (`CPV_UNAVAILABLE` — by `oggetto_principale_contratto`):** `cod_cpv = '99999999'` or empty → **`1,092 / 17,317` (`6.31%`)** across **`891` pairs** (secondary cue requiring object-text verification).
+  - **Repeat-supplier attribute (context only, NOT a flag):** Non-consecutive repeat awards (`>= 2` distinct `numero_gara` in the year within the same buyer + category) are surfaced as `has_repeat_supplier_attr` (`5,566` D2-A CIGs / `16.23%`; `3,638` D2-B CIGs / `21.01%`) without inflating `total_triage_signals`.
+- **Neutral Example CIGs (D2-A consecutive 3-digit CPV, 11-digit entities only):**
+  1. **`B0E49E8B2B` → `B0E4A65255`** — Urban public-transit operator → single rolling-stock supplier | CPV group `346` | consecutive direct awards (`€95.0k` re-award).
+  2. **`B0C4089B6A` → `B0C41B0EDA`** — Municipality → single energy supplier | CPV group `093` (electricity/heating) | consecutive direct awards (`€80.3k` re-award).
+  3. **`B0B1561C4C` → `B1093B12E9`** — Municipal multi-service company → single insurance intermediary | CPV group `665` (insurance services) | consecutive direct awards (`€18.2k` re-award).
+- **Primary benign explanation:** Motivated derogation under Art. 49, c. 4 due to market structure and lack of effective alternatives (e.g., proprietary OEM rolling-stock parts), distinct value bands established by internal buyer regulations (Art. 49, c. 3), or distinct sub-categories within a 3-digit CPV group.
 
 ---
 
@@ -112,15 +113,19 @@ Single-offer competitive tenders (`C1`, `48.7%` base rate) and isolated near-cap
 ---
 
 ### Flag C3 — Short Bidding Window (`PROCEDURA APERTA` & `PROCEDURA RISTRETTA` ONLY)
-- **Legal basis:** **Arts. 71–72**, D.Lgs. 36/2023 & **Reg. UE 2023/2495** (`€5.538M` works; `€221k` ordinary sub-central services/supplies; `€443k` special sectors). Above-EU electronic open tenders require a **`30-day`** floor (`15d` only with Prior Indicative Notice or motivated urgency). Negotiated procedures without prior publication (`12–15d` normal) are **strictly excluded**.
-- **Full-year 2024 measured rates (`2,992` Open/Restricted tenders: `2,859` Open, `133` Restricted; `2,793` positive windows, `117` `<= 0d` date anomalies):**
-  - **C3-Statutory (Above EU `< 30d`, no valid acceleration/urgency reason):** **`284 / 1,614` (`17.60%`)** (`273` Open, `11` Restricted; **`31`** below the `15-day` accelerated floor).
-  - **C3-Decile (`<= p10` within procedure: `p10 = 20.0d` Open [median `33.0d`], `6.0d` Restricted [median `18.0d`]): `295 / 2,793` (`10.56%`)**. Union flagged: **`491`** tenders.
+- **Legal basis:** **Arts. 14 & 71–72**, D.Lgs. 36/2023 & **Reg. UE 2023/2495** (`€5.538M` works; `€221k` ordinary sub-central services/supplies; `€443k` special sectors). Because multi-lot procedures aggregate toward EU thresholds (Art. 14), the EU threshold is evaluated on **`GREATEST(importo_complessivo_gara, importo_lotto)`** (raising above-EU Open/Restricted tenders from `1,636` to **`2,219`**). Above-EU electronic open tenders carry a **`30-day` reference** (`15d` minimum with Prior Indicative Notice or motivated urgency). Negotiated procedures without prior publication (`12–15d` normal) are **strictly excluded**.
+- **Tiered below-30-day reference (never worded as "breach"):** Because the legal clock starts at TED notice transmission and ANAC `data_pubblicazione` can lag transmission by 1–5 days, below-30-day above-EU windows (with no structured acceleration/urgency excuse) are classified into three explicit evidence tiers:
+  - **`STRONG` (`< 15d`, primary flag):** Below even the reduced 15-day minimum — **`66 / 2,197` (`3.00%`)** (`65` Open, `1` Restricted).
+  - **`MODERATE` (`15–24d`, primary flag):** Lawful only with a Prior Indicative Notice or motivated urgency not visible in structured PCP fields — **`167 / 2,197` (`7.60%`)** (`158` Open, `9` Restricted).
+  - **`WEAK` (`25–29d`, secondary flag):** Within plausible transmission-to-publication date lag — **`151 / 2,197` (`6.87%`)** (`150` Open, `1` Restricted).
+- **Full-year 2024 measured rates (`2,992` Open/Restricted tenders: `2,859` Open, `133` Restricted; `2,793` positive windows, `117` `<= 0d` date anomalies; `2,219` above-EU total / `2,197` positive above-EU):**
+  - **C3 Below 30-day reference (`< 30d` across all 3 tiers):** **`384 / 2,197` (`17.48%`)** (`66` Strong + `167` Moderate + `151` Weak).
+  - **C3-Decile (`<= p10` within procedure, primary flag: `p10 = 20.0d` Open [median `33.0d`], `6.0d` Restricted [median `18.0d`]): `295 / 2,793` (`10.56%`)**. Primary union: **`379`**; all-tiers union: **`530`**.
 - **Neutral Example CIGs (above-EU `PROCEDURA APERTA`, `MOTIVO_URGENZA = non applicabile`, `FLAG_PROC_ACCELERATA = 0`, 11-digit entities only):**
-  1. **`B0ACFF0E40`** — **`13 days`** (`2024-03-07 → 2024-03-20`) | `SERVIZI` `€2.14M` | Inter-municipal waste utility — liquid digestate treatment — **featured co-occurrence (`C3 + C1`)**.
-  2. **`B0F885D7BB`** — **`19 days`** (`2024-03-27 → 2024-04-15`) | `FORNITURE` `€292.5k` | Municipal catering company — gluten-free school food supplies — **co-occurrence (`C3 + C1`)**.
-  3. **`B06D5A188A`** — **`23 days`** (`2024-03-13 → 2024-04-05`) | `LAVORI` `€14.13M` | Municipal engineering/water utility — BIM executive design & civil works (`2` RTI offers).
-- **Primary benign explanation:** Publication-date lag between EU TED dispatch and ANAC PCP `data_pubblicazione`, lawful Art. 71 c. 2 reduction to 15 days following a Prior Indicative Notice (*avviso di preinformazione*), or motivated urgency recorded in the tender dossier but left `'NON APPLICABILE'` in structured PCP fields.
+  1. **`B0ACFF0E40`** — **`13 days` (`STRONG` tier)** (`2024-03-07 → 2024-03-20`) | `SERVIZI` `€2.14M` | Inter-municipal waste utility — liquid digestate treatment — **featured co-occurrence (`C3 + C1`)**.
+  2. **`B0F885D7BB`** — **`19 days` (`MODERATE` tier)** (`2024-03-27 → 2024-04-15`) | `FORNITURE` Lot `€292.5k` / Procedure `€427.5k` | Municipal catering company — gluten-free school food supplies — **co-occurrence (`C3 + C1`)**.
+  3. **`B06D5A188A`** — **`23 days` (`MODERATE` tier)** (`2024-03-13 → 2024-04-05`) | `LAVORI` `€14.13M` | Municipal engineering/water utility — BIM executive design & civil works (`2` RTI offers).
+- **Primary benign explanation:** Transmission-to-publication date lag between EU TED dispatch and ANAC PCP `data_pubblicazione` (explaining `WEAK` `25–29d` cases), lawful Art. 71 c. 2 reduction to 15 days following a Prior Indicative Notice (*avviso di preinformazione*), or motivated urgency recorded in the tender dossier but left `'NON APPLICABILE'` in structured PCP fields.
 
 ---
 

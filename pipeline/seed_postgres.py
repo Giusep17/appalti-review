@@ -31,13 +31,14 @@ SEED_TABLE_SPECS: tuple[tuple[str, str], ...] = (
         SELECT
             cig, source_month, proc_bucket, tipo_scelta_contraente,
             oggetto_principale_contratto, oggetto_lotto, cod_cpv, cpv_division,
-            importo_lotto, importo_aggiudicazione, effective_value,
-            data_pubblicazione, data_scadenza_offerta, window_days,
+            cpv_group, importo_complessivo_gara, importo_lotto, importo_aggiudicazione,
+            effective_value, data_pubblicazione, data_scadenza_offerta, window_days,
             data_aggiudicazione_definitiva, buyer_key, buyer_name,
             winner_count, primary_supplier_key, primary_supplier_name,
             has_natural_person_winner, is_pnrr_pnc, cup_count,
             has_single_offer_attr, c1_provenance_badge, c1_structural_tag,
-            has_false_single_bid_conflict, is_near_cap_attr, variant_count,
+            has_false_single_bid_conflict, is_near_cap_attr, has_repeat_supplier_attr,
+            c3_below_30d_tier, variant_count,
             cig_flag_count, pair_buyer_flag_count, secondary_flag_count,
             c1_cooccurrence_count, total_triage_signals,
             to_json(ui_rule_ids)::VARCHAR AS ui_rule_ids_json
@@ -75,8 +76,10 @@ SEED_TABLE_SPECS: tuple[tuple[str, str], ...] = (
             buyer_key, buyer_name, supplier_key, supplier_name,
             supplier_is_natural_person, group_bucket AS detail_bucket,
             repeat_cig_count AS cig_count, distinct_gara_count AS metric_count,
+            consecutive_cig_count, is_consecutive_flagged AS is_flagged,
             cumulative_value AS total_value, NULL::DOUBLE AS spend_share,
-            to_json(cigs)::VARCHAR AS cigs_json
+            to_json(cigs)::VARCHAR AS cigs_json,
+            to_json(consecutive_cigs)::VARCHAR AS flagged_cigs_json
         FROM gold_d2_pairs
         UNION ALL
         SELECT
@@ -85,8 +88,10 @@ SEED_TABLE_SPECS: tuple[tuple[str, str], ...] = (
             buyer_key, buyer_name, supplier_key, supplier_name,
             supplier_is_natural_person, 'DIRECT_STANDALONE' AS detail_bucket,
             pair_award_count AS cig_count, buyer_award_count AS metric_count,
+            NULL::INTEGER AS consecutive_cig_count, TRUE AS is_flagged,
             pair_spend AS total_value, spend_share,
-            to_json(cigs)::VARCHAR AS cigs_json
+            to_json(cigs)::VARCHAR AS cigs_json,
+            to_json(cigs)::VARCHAR AS flagged_cigs_json
         FROM gold_d3_concentration
         WHERE is_d3_flagged = TRUE
         """,
@@ -121,6 +126,8 @@ CREATE TABLE IF NOT EXISTS triage_tenders (
     oggetto_lotto TEXT NOT NULL,
     cod_cpv TEXT NOT NULL,
     cpv_division TEXT NOT NULL,
+    cpv_group TEXT NOT NULL,
+    importo_complessivo_gara DOUBLE PRECISION,
     importo_lotto DOUBLE PRECISION,
     importo_aggiudicazione DOUBLE PRECISION,
     effective_value DOUBLE PRECISION NOT NULL,
@@ -141,6 +148,8 @@ CREATE TABLE IF NOT EXISTS triage_tenders (
     c1_structural_tag TEXT NOT NULL,
     has_false_single_bid_conflict BOOLEAN NOT NULL,
     is_near_cap_attr BOOLEAN NOT NULL,
+    has_repeat_supplier_attr BOOLEAN NOT NULL,
+    c3_below_30d_tier TEXT NOT NULL,
     variant_count INTEGER NOT NULL,
     cig_flag_count INTEGER NOT NULL,
     pair_buyer_flag_count INTEGER NOT NULL,
@@ -187,9 +196,12 @@ CREATE TABLE IF NOT EXISTS buyer_supplier_patterns (
     detail_bucket TEXT NOT NULL,
     cig_count INTEGER NOT NULL,
     metric_count INTEGER NOT NULL,
+    consecutive_cig_count INTEGER,
+    is_flagged BOOLEAN NOT NULL,
     total_value DOUBLE PRECISION NOT NULL,
     spend_share DOUBLE PRECISION,
     cigs_json JSONB NOT NULL,
+    flagged_cigs_json JSONB NOT NULL,
     PRIMARY KEY (pattern_family, pattern_type, buyer_key, supplier_key, detail_bucket)
 );
 
