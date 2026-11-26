@@ -1,4 +1,4 @@
-.PHONY: help setup init-salt lint test ingest-march ingest-2024 verify-m1
+.PHONY: help setup init-salt lint test ingest-march ingest-2024 lineage verify-m1 verify-m2
 
 PYTHON ?= .venv/bin/python
 PYTEST ?= .venv/bin/pytest
@@ -12,9 +12,11 @@ help:
 	@echo "  init-salt     Generate persistent gitignored .local/hmac_salt (never commit)"
 	@echo "  ingest-march  Build March 2024 (N=1 regression fixture) silver snapshot"
 	@echo "  ingest-2024   Build full-year 2024 (N=12) silver snapshot"
+	@echo "  lineage       Run M2 counts-only delta lineage demo (parent-base guard + regen log)"
 	@echo "  test          Run pytest suite (unit + integration if built snapshots exist)"
 	@echo "  lint          Run ruff check"
 	@echo "  verify-m1     Run ingest-march, ingest-2024, lint, and full pytest"
+	@echo "  verify-m2     Run lineage, lint, and full pytest"
 
 setup:
 	python3 -m venv .venv
@@ -38,6 +40,12 @@ ingest-2024:
 		--out-db "$(OUT_DIR)/lombardia_2024.duckdb" \
 		--out-manifest "$(OUT_DIR)/snapshot_manifest_2024.json"
 
+lineage:
+	$(PYTHON) -m pipeline.lineage_demo \
+		--data-dir "$(DATA_DIR)" \
+		--out-json "$(OUT_DIR)/lineage_summary.json" \
+		--silver-db "$(OUT_DIR)/lombardia_2024.duckdb"
+
 lint:
 	$(RUFF) check pipeline tests
 
@@ -45,3 +53,5 @@ test:
 	$(PYTEST)
 
 verify-m1: ingest-march ingest-2024 lint test
+
+verify-m2: lineage lint test
