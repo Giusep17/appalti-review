@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { HIDDEN_RULE_IDS, UI_VISIBLE_RULE_IDS } from "./constants";
+import { containsEmbeddedPersonalCf } from "./pii-guard";
 
 export const REVIEW_STATUSES = [
   "NEW",
@@ -32,6 +33,49 @@ export function isValidReviewTransition(from: ReviewStatus, to: ReviewStatus): b
   if (to === "NEW") return false;
   return ALLOWED_TRANSITIONS[from].includes(to as TargetReviewStatus);
 }
+
+/** Strict enum of benign-explanation checklist IDs (no free-text smuggling in benignChecks). */
+export const BENIGN_CHECK_IDS = [
+  "C1_SOURCE_CONFLICT_MULTIOFFER_VERIFIED",
+  "C1_THIN_SPECIALIZED_MARKET",
+  "C1_ART76_OR_ART193_STRUCTURAL",
+  "C3_TED_TRANSMISSION_LAG_PLAUSIBLE",
+  "C3_ART71_PRIOR_NOTICE_OR_URGENCY",
+  "D1_LEGITIMATE_FRAMEWORK_CEILING",
+  "D2_ART49_C4_DEROGATION_DOCUMENTED",
+  "D2_ART49_C3_VALUE_BAND_OR_SUBCATEGORY",
+  "D2_CPV_99999999_UNRELATED_OBJECT",
+  "D3_SMALL_BUYER_ESSENTIAL_VENDOR",
+  "E1_UNFORESEEN_SITE_OR_ART60_REVISION",
+] as const;
+
+export type BenignCheckId = (typeof BENIGN_CHECK_IDS)[number];
+export const BenignCheckIdSchema = z.enum(BENIGN_CHECK_IDS);
+
+export const BENIGN_CHECK_LABELS: Record<BenignCheckId, string> = {
+  C1_SOURCE_CONFLICT_MULTIOFFER_VERIFIED:
+    "C1: Consortium-aware partecipanti and/or n_amm confirm >=2 genuine offers (overrules n_off=1)",
+  C1_THIN_SPECIALIZED_MARKET:
+    "C1: Thin specialized regional market or high mandatory SOA/prezzario technical threshold",
+  C1_ART76_OR_ART193_STRUCTURAL:
+    "C1: Structural single bidder (Art. 76 exclusivity or Art. 193 project-finance promoter)",
+  C3_TED_TRANSMISSION_LAG_PLAUSIBLE:
+    "C3: Window difference consistent with TED dispatch-to-ANAC publication lag (1–5 days)",
+  C3_ART71_PRIOR_NOTICE_OR_URGENCY:
+    "C3: Lawful Art. 71 c.2 reduction (Prior Indicative Notice) or motivated urgency in dossier",
+  D1_LEGITIMATE_FRAMEWORK_CEILING:
+    "D1: Legitimate single-operator framework ceiling or annual budget sized to Art. 50 cap",
+  D2_ART49_C4_DEROGATION_DOCUMENTED:
+    "D2: Motivated Art. 49 c.4 derogation (market structure / OEM exclusivity)",
+  D2_ART49_C3_VALUE_BAND_OR_SUBCATEGORY:
+    "D2: Distinct Art. 49 c.3 buyer value band or distinct sub-category within 3-digit CPV group",
+  D2_CPV_99999999_UNRELATED_OBJECT:
+    "D2-B: Placeholder CPV 99999999 inspected — tender object texts cover unrelated categories",
+  D3_SMALL_BUYER_ESSENTIAL_VENDOR:
+    "D3: Low-volume buyer where a single essential IT/energy/maintenance contract dominates spend",
+  E1_UNFORESEEN_SITE_OR_ART60_REVISION:
+    "E1: Unforeseen physical/site condition, statutory Art. 60 price revision, or budgeted option",
+};
 
 export const REASON_CODES_BY_STATUS = {
   UNDER_REVIEW: ["INITIAL_TRIAGE", "REOPENED_FOR_REVIEW", "DOCS_RECEIVED_REASSESS"],
@@ -113,31 +157,34 @@ export const CigSchema = z
   .toUpperCase()
   .regex(/^[A-Z0-9]{10}$/, "CIG must be a 10-character alphanumeric code");
 
+/**
+ * Strict transition payload:
+ * - No client-chosen `actorLabel` (`.strict()` rejects unknown fields with 400).
+ * - `benignChecks` restricted to predefined enum IDs.
+ * - `notes` rejected at write time if an Italian personal Codice Fiscale is detected.
+ */
 export const CreateReviewTransitionSchema = z
   .object({
     cig: CigSchema,
     toStatus: z.enum(TARGET_REVIEW_STATUSES),
     reasonCode: z.enum(ALL_REASON_CODES).optional().nullable(),
-    benignChecks: z.array(z.string().trim().min(1).max(200)).max(20).optional().default([]),
+    benignChecks: z.array(BenignCheckIdSchema).max(BENIGN_CHECK_IDS.length).optional().default([]),
     notes: z.string().trim().max(2000).optional().default(""),
-    actorLabel: z.string().trim().min(1).max(60).optional(),
   })
+  .strict()
   .superRefine((val, ctx) => {
     const allowedCodes = REASON_CODES_BY_STATUS[val.toStatus] as readonly string[];
     const requiresReason = val.toStatus !== "UNDER_REVIEW";
 
     if (requiresReason && !val.reasonCode) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["reasonCode"],
         message: `reasonCode is required when transitioning to ${val.toStatus}`,
       });
-      return;
-    }
-
-    if (val.reasonCode && !allowedCodes.includes(val.reasonCode)) {
+    } else if (val.reasonCode && !allowedCodes.includes(val.reasonCode)) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["reasonCode"],
         message: `reasonCode "${val.reasonCode}" is not valid for status ${val.toStatus}`,
       });
@@ -145,10 +192,29 @@ export const CreateReviewTransitionSchema = z
 
     if (val.reasonCode === "OTHER_BENIGN_VERIFIED" && val.notes.length < 5) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["notes"],
         message: "notes (>= 5 characters) are required when using OTHER_BENIGN_VERIFIED",
       });
+    }
+
+    if (containsEmbeddedPersonalCf(val.notes)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["notes"],
+        message:
+          "notes must not contain a personal Codice Fiscale (PII is blocked at write time)",
+      });
+    }
+
+    for (const check of val.benignChecks) {
+      if (containsEmbeddedPersonalCf(check)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["benignChecks"],
+          message: "benignChecks must not contain a personal Codice Fiscale",
+        });
+      }
     }
   });
 
@@ -184,6 +250,15 @@ export const QueueQuerySchema = z
         "ZERO_ADMITTED_ANOMALY",
       ])
       .optional(),
+    d2Status: z
+      .enum([
+        "CONSECUTIVE_FLAGGED",
+        "ROTATED_DIFFERENT_SUPPLIER",
+        "NOT_EVALUABLE",
+        "EXEMPT_LT_5K",
+        "NOT_APPLICABLE",
+      ])
+      .optional(),
     reviewStatus: z
       .enum(["ALL", "NEW", "UNDER_REVIEW", "DISMISSED_BENIGN", "REQUEST_DOCS", "ESCALATE_AUDIT"])
       .optional()
@@ -203,13 +278,13 @@ export const QueueQuerySchema = z
     if (val.ruleId) {
       if (HIDDEN_RULE_IDS.has(val.ruleId)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: "custom",
           path: ["ruleId"],
           message: `${val.ruleId} is evaluated offline only and hidden from the UI`,
         });
       } else if (!(UI_VISIBLE_RULE_IDS as readonly string[]).includes(val.ruleId)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: "custom",
           path: ["ruleId"],
           message: `Unknown ruleId "${val.ruleId}"`,
         });
@@ -245,13 +320,17 @@ export const ReviewsQuerySchema = z.object({
 export type ReviewsQuery = z.infer<typeof ReviewsQuerySchema>;
 
 export const AuthSessionBodySchema = z.discriminatedUnion("mode", [
-  z.object({
-    mode: z.literal("passcode"),
-    passcode: z.string().min(1, "Passcode is required").max(200),
-  }),
-  z.object({
-    mode: z.literal("sandbox"),
-  }),
+  z
+    .object({
+      mode: z.literal("passcode"),
+      passcode: z.string().min(1, "Passcode is required").max(256),
+    })
+    .strict(),
+  z
+    .object({
+      mode: z.literal("sandbox"),
+    })
+    .strict(),
 ]);
 
 export type AuthSessionBody = z.infer<typeof AuthSessionBodySchema>;

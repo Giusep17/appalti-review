@@ -1,26 +1,33 @@
 import { NextResponse } from "next/server";
 import {
-  deriveReviewerCookieToken,
+  checkPasscodeRateLimit,
+  clearPasscodeFailures,
   formatSetCookie,
   generateSandboxToken,
+  getClientRateLimitKey,
   isPasscodeConfigured,
+  issueReviewerSessionToken,
+  MIN_PASSCODE_LENGTH,
+  recordPasscodeFailure,
   resolveAuthFromRequest,
   REVIEWER_COOKIE_NAME,
   SANDBOX_COOKIE_NAME,
+  SESSION_TTL_SECONDS,
   verifyReviewerPasscode,
 } from "@/lib/auth";
 import { handleApiError } from "@/lib/errors";
+import { getRepository } from "@/lib/repository";
+import { readJsonBodyWithLimit } from "@/lib/request-body";
 import { AuthSessionBodySchema } from "@/lib/review-workflow";
 
 export const dynamic = "force-dynamic";
-
-const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 export async function GET(request: Request) {
   const auth = resolveAuthFromRequest(request);
   return NextResponse.json({
     mode: auth.mode,
     canWrite: auth.canWrite,
+    canReadReviews: auth.canReadReviews,
     scopeType: auth.scopeType,
     actorLabel: auth.actorLabel,
     passcodeConfigured: auth.passcodeConfigured,
@@ -29,7 +36,7 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    const rawBody: unknown = await request.json();
+    const rawBody = await readJsonBodyWithLimit(request);
     const parsed = AuthSessionBodySchema.parse(rawBody);
 
     if (parsed.mode === "passcode") {
@@ -37,14 +44,29 @@ export async function POST(request: Request) {
         return NextResponse.json(
           {
             error: "PASSCODE_NOT_CONFIGURED",
-            message:
-              "Shared reviewer passcode is not configured on this deployment. Use sandbox mode for isolated session writeback.",
+            message: `Shared reviewer passcode is disabled unless REVIEWER_PASSCODE is configured with at least ${MIN_PASSCODE_LENGTH} high-entropy characters. Use sandbox mode for isolated session writeback.`,
           },
           { status: 503 },
         );
       }
 
+      const clientKey = getClientRateLimitKey(request);
+      const rateLimit = checkPasscodeRateLimit(clientKey);
+      if (!rateLimit.allowed) {
+        return NextResponse.json(
+          {
+            error: "RATE_LIMITED",
+            message: `Too many failed passcode attempts. Try again in ${rateLimit.retryAfterSec} seconds.`,
+          },
+          {
+            status: 429,
+            headers: { "Retry-After": String(rateLimit.retryAfterSec) },
+          },
+        );
+      }
+
       if (!verifyReviewerPasscode(parsed.passcode)) {
+        recordPasscodeFailure(clientKey);
         return NextResponse.json(
           {
             error: "INVALID_PASSCODE",
@@ -54,31 +76,43 @@ export async function POST(request: Request) {
         );
       }
 
-      const token = deriveReviewerCookieToken(parsed.passcode);
+      clearPasscodeFailures(clientKey);
+      const token = issueReviewerSessionToken(parsed.passcode);
       const res = NextResponse.json({
         mode: "PASSCODE",
         canWrite: true,
+        canReadReviews: true,
         scopeType: "official",
         actorLabel: "reviewer",
         passcodeConfigured: true,
       });
-      res.headers.append("Set-Cookie", formatSetCookie(REVIEWER_COOKIE_NAME, token, SESSION_MAX_AGE_SECONDS));
+      res.headers.append(
+        "Set-Cookie",
+        formatSetCookie(REVIEWER_COOKIE_NAME, token, SESSION_TTL_SECONDS),
+      );
       res.headers.append("Set-Cookie", formatSetCookie(SANDBOX_COOKIE_NAME, "", 0));
       return res;
     }
 
-    // Per-session sandbox cookie mode (isolated writes scoped to random session token)
+    // Per-session sandbox cookie mode: opportunistically purge >7-day expired sandbox rows
+    try {
+      await getRepository().purgeExpiredSandboxData();
+    } catch {
+      // Best-effort retention purge must not block sandbox session creation
+    }
+
     const sandboxToken = generateSandboxToken();
     const res = NextResponse.json({
       mode: "SANDBOX",
       canWrite: true,
+      canReadReviews: true,
       scopeType: "sandbox",
       actorLabel: "sandbox-analyst",
       passcodeConfigured: isPasscodeConfigured(),
     });
     res.headers.append(
       "Set-Cookie",
-      formatSetCookie(SANDBOX_COOKIE_NAME, sandboxToken, SESSION_MAX_AGE_SECONDS),
+      formatSetCookie(SANDBOX_COOKIE_NAME, sandboxToken, SESSION_TTL_SECONDS),
     );
     res.headers.append("Set-Cookie", formatSetCookie(REVIEWER_COOKIE_NAME, "", 0));
     return res;
@@ -97,7 +131,8 @@ export async function DELETE() {
   const res = NextResponse.json({
     mode: "READ_ONLY",
     canWrite: false,
-    scopeType: "official",
+    canReadReviews: false,
+    scopeType: "none",
     actorLabel: "public-readonly",
     passcodeConfigured: isPasscodeConfigured(),
   });

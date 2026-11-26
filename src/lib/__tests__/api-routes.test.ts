@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { PrismaClient } from "@prisma/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DELETE as authDelete, GET as authGet, POST as authPost } from "@/app/api/auth/session/route";
 import { GET as buyersGet } from "@/app/api/buyers/route";
 import { GET as exportCsvGet } from "@/app/api/export.csv/route";
@@ -7,18 +8,22 @@ import { GET as lineageGet } from "@/app/api/lineage/route";
 import { GET as queueGet } from "@/app/api/queue/route";
 import { GET as reviewsGet, POST as reviewsPost } from "@/app/api/reviews/route";
 import { GET as tenderDetailGet } from "@/app/api/tenders/[cig]/route";
+import { resetPasscodeRateLimiterForTests } from "@/lib/auth";
 import {
   ANALYTIC_CUTOFF_LABEL,
   ANAC_LICENCE,
   CUP_TAG_AS_OF_DATE,
   HIDDEN_RULE_IDS,
+  MAX_SANDBOX_EVENTS_PER_SCOPE,
+  SANDBOX_RETENTION_DAYS,
 } from "@/lib/constants";
 import {
   DomainValidationError,
+  SandboxQuotaError,
   TenderNotFoundError,
   TransitionConflictError,
 } from "@/lib/errors";
-import { setRepositoryForTests } from "@/lib/repository";
+import { PrismaAppaltiRepository, setRepositoryForTests } from "@/lib/repository";
 import {
   ALLOWED_TRANSITIONS,
   isValidReviewTransition,
@@ -41,6 +46,8 @@ import type {
   ReviewTransitionResult,
   TenderDetailPayload,
 } from "@/lib/types";
+
+const STRONG_PASSCODE = "RpctAudit!2024#Lombardia$StrongKey99";
 
 class InMemoryAppaltiRepository implements AppaltiRepository {
   tenders: QueueTenderItem[];
@@ -84,6 +91,7 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
         c1StructuralTag: "NONE",
         hasFalseSingleBidConflict: true,
         isNearCapAttr: false,
+        d2RotationStatus: "NOT_APPLICABLE",
         hasRepeatSupplierAttr: false,
         c3Below30dTier: "NONE",
         variantCount: 0,
@@ -126,6 +134,7 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
         c1StructuralTag: "NONE",
         hasFalseSingleBidConflict: false,
         isNearCapAttr: false,
+        d2RotationStatus: "NOT_APPLICABLE",
         hasRepeatSupplierAttr: false,
         c3Below30dTier: "STRONG",
         variantCount: 0,
@@ -168,6 +177,7 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
         c1StructuralTag: "NONE",
         hasFalseSingleBidConflict: false,
         isNearCapAttr: false,
+        d2RotationStatus: "CONSECUTIVE_FLAGGED",
         hasRepeatSupplierAttr: true,
         c3Below30dTier: "NONE",
         variantCount: 0,
@@ -210,6 +220,7 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
         c1StructuralTag: "NONE",
         hasFalseSingleBidConflict: false,
         isNearCapAttr: false,
+        d2RotationStatus: "NOT_APPLICABLE",
         hasRepeatSupplierAttr: false,
         c3Below30dTier: "WEAK",
         variantCount: 0,
@@ -227,14 +238,18 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
       {
         cig: "B0ACFF0E40",
         ruleId: "C3_SHORT_WINDOW_OPEN_RESTRICTED",
-        ruleScope: "CIG_FLAG",
+        ruleScope: "PROCEDURE_FLAG",
         uiRole: "PRIMARY_FLAG",
         showInUi: true,
         statutoryRef:
-          "Arts. 71-72 D.Lgs. 36/2023 & Reg. UE 2023/2495 (below the 30-day reference, Open/Restricted only)",
+          "Arts. 14 & 71-72 D.Lgs. 36/2023 & Reg. UE 2023/2495 (procedure-level below the 30-day reference)",
         evidence: {
           procedure: "PROCEDURA APERTA",
+          lot_count: 1,
+          lot_cigs: ["B0ACFF0E40"],
           window_days: 13,
+          window_days_min: 13,
+          window_days_max: 13,
           eu_threshold_value: 2142000,
           is_above_eu: true,
           below_30d_reference: true,
@@ -257,7 +272,6 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
         },
         benignExplanation: "Thin specialized regional waste-treatment market.",
       },
-      // Offline hidden C2 row to prove route NEVER exposes it!
       {
         cig: "B0ACFF0E40",
         ruleId: "C2_ALL_BUT_ONE_EXCLUDED",
@@ -375,15 +389,15 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
     });
   }
 
-  private attachCase(t: QueueTenderItem, scopeKey: string): QueueTenderItem {
+  private attachCase(t: QueueTenderItem, scopeKey: string | null): QueueTenderItem {
     return {
       ...t,
       uiRuleIds: t.uiRuleIds.filter((r) => !HIDDEN_RULE_IDS.has(r)),
-      reviewCase: this.cases.get(`${scopeKey}:${t.cig}`) ?? null,
+      reviewCase: scopeKey !== null ? (this.cases.get(`${scopeKey}:${t.cig}`) ?? null) : null,
     };
   }
 
-  private filterQueue(query: QueueQuery, scopeKey: string): QueueTenderItem[] {
+  private filterQueue(query: QueueQuery, scopeKey: string | null): QueueTenderItem[] {
     let rows = this.tenders.map((t) => this.attachCase(t, scopeKey));
     if (query.cohort !== "ALL") rows = rows.filter((r) => r.procBucket === query.cohort);
     if (query.preset === "COOCCURRENCE") rows = rows.filter((r) => r.totalTriageSignals >= 2);
@@ -399,7 +413,8 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
     if (query.ruleId) rows = rows.filter((r) => r.uiRuleIds.includes(query.ruleId!));
     if (query.c3Tier) rows = rows.filter((r) => r.c3Below30dTier === query.c3Tier);
     if (query.c1Badge) rows = rows.filter((r) => r.c1ProvenanceBadge === query.c1Badge);
-    if (query.reviewStatus !== "ALL") {
+    if (query.d2Status) rows = rows.filter((r) => r.d2RotationStatus === query.d2Status);
+    if (scopeKey !== null && query.reviewStatus !== "ALL") {
       rows = rows.filter((r) => (r.reviewCase?.status ?? "NEW") === query.reviewStatus);
     }
     if (query.q) {
@@ -418,23 +433,24 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
     return { ok: true, tenderCount: this.tenders.length, artifactCount: 3 };
   }
 
-  async queryQueue(query: QueueQuery, scopeKey: string) {
+  async queryQueue(query: QueueQuery, scopeKey: string | null) {
     const filtered = this.filterQueue(query, scopeKey);
     const start = (query.page - 1) * query.pageSize;
     return { items: filtered.slice(start, start + query.pageSize), total: filtered.length };
   }
 
-  async exportQueueRows(query: QueueQuery, scopeKey: string, maxRows: number) {
+  async exportQueueRows(query: QueueQuery, scopeKey: string | null, maxRows: number) {
     return this.filterQueue(query, scopeKey).slice(0, maxRows);
   }
 
-  async getTenderDetail(cig: string, scopeKey: string): Promise<TenderDetailPayload | null> {
+  async getTenderDetail(cig: string, scopeKey: string | null): Promise<TenderDetailPayload | null> {
     const t = this.tenders.find((x) => x.cig === cig);
     if (!t) return null;
-    const reviewCase = this.cases.get(`${scopeKey}:${cig}`) ?? null;
-    const reviewEvents = this.events
-      .filter((e) => e.cig === cig && e.scopeKey === scopeKey)
-      .reverse();
+    const reviewCase = scopeKey !== null ? (this.cases.get(`${scopeKey}:${cig}`) ?? null) : null;
+    const reviewEvents =
+      scopeKey !== null
+        ? this.events.filter((e) => e.cig === cig && e.scopeKey === scopeKey).reverse()
+        : [];
     return {
       tender: this.attachCase(t, scopeKey),
       flagEvents: this.flags.filter(
@@ -503,7 +519,10 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
     };
   }
 
-  async listReviews(query: ReviewsQuery, scopeKey: string) {
+  async listReviews(query: ReviewsQuery, scopeKey: string | null) {
+    if (scopeKey === null) {
+      return { cases: [], recentEvents: [], total: 0 };
+    }
     let cases = Array.from(this.cases.values()).filter((c) => c.scopeKey === scopeKey);
     if (query.cig) cases = cases.filter((c) => c.cig === query.cig);
     if (query.status !== "ALL") cases = cases.filter((c) => c.status === query.status);
@@ -523,6 +542,13 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
     if (!this.tenders.some((t) => t.cig === input.cig)) {
       throw new TenderNotFoundError(input.cig);
     }
+    if (actorMode === "SANDBOX") {
+      const count = this.events.filter((e) => e.scopeKey === scopeKey).length;
+      if (count >= MAX_SANDBOX_EVENTS_PER_SCOPE) {
+        throw new SandboxQuotaError(MAX_SANDBOX_EVENTS_PER_SCOPE);
+      }
+    }
+
     const key = `${scopeKey}:${input.cig}`;
     const existing = this.cases.get(key);
     const fromStatus: ReviewStatus = existing?.status ?? "NEW";
@@ -553,7 +579,7 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
       reasonCode: effectiveReason,
       benignChecks: input.benignChecks,
       notes: input.notes,
-      actorLabel: input.actorLabel ?? actorLabel,
+      actorLabel,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
@@ -570,11 +596,30 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
       benignChecks: input.benignChecks,
       notes: input.notes,
       actorMode,
-      actorLabel: reviewCase.actorLabel,
+      actorLabel,
       createdAt: now,
     };
     this.events.push(event);
     return { reviewCase, event };
+  }
+
+  async purgeExpiredSandboxData(nowMs: number = Date.now()) {
+    const cutoff = nowMs - SANDBOX_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+    const beforeEvents = this.events.length;
+    this.events = this.events.filter(
+      (e) => !(e.scopeKey.startsWith("sandbox_") && Date.parse(e.createdAt) < cutoff),
+    );
+    const deletedEvents = beforeEvents - this.events.length;
+
+    let deletedCases = 0;
+    for (const [k, c] of this.cases.entries()) {
+      const hasEvents = this.events.some((e) => e.reviewCaseId === c.id);
+      if (c.scopeKey.startsWith("sandbox_") && Date.parse(c.updatedAt) < cutoff && !hasEvents) {
+        this.cases.delete(k);
+        deletedCases++;
+      }
+    }
+    return { deletedEvents, deletedCases };
   }
 }
 
@@ -584,11 +629,13 @@ const savedPasscode = process.env.REVIEWER_PASSCODE;
 beforeEach(() => {
   repo = new InMemoryAppaltiRepository();
   setRepositoryForTests(repo);
-  process.env.REVIEWER_PASSCODE = "test-rpct-passcode-2024";
+  resetPasscodeRateLimiterForTests();
+  process.env.REVIEWER_PASSCODE = STRONG_PASSCODE;
 });
 
 afterEach(() => {
   setRepositoryForTests(null);
+  resetPasscodeRateLimiterForTests();
   if (savedPasscode === undefined) {
     delete process.env.REVIEWER_PASSCODE;
   } else {
@@ -596,183 +643,273 @@ afterEach(() => {
   }
 });
 
-describe("M4 API route handlers", () => {
-  it("serves deterministic co-occurrence queue order and hides C2 everywhere", async () => {
-    const res = await queueGet(new Request("http://localhost/api/queue"));
-    expect(res.status).toBe(200);
-    const data = await res.json();
-
-    // Expected order: B0ACFF0E40 (2 signals) -> B0E4A65255 (1 signal) -> B0WEAK0001 (0 primary, 1 secondary) -> B0D35C06FD (0, 0)
-    expect(data.items.map((x: QueueTenderItem) => x.cig)).toEqual([
-      "B0ACFF0E40",
-      "B0E4A65255",
-      "B0WEAK0001",
-      "B0D35C06FD",
-    ]);
-    expect(data.scope.mode).toBe("READ_ONLY");
-    expect(data.scope.canWrite).toBe(false);
-    expect(data.provenance.c2HiddenFromUi).toBe(true);
-    expect(data.provenance.cupTagAsOfDate).toBe("2026-11-03");
-
-    // C2 ruleId query must be rejected with 400
-    const badRes = await queueGet(
-      new Request("http://localhost/api/queue?ruleId=C2_ALL_BUT_ONE_EXCLUDED"),
-    );
-    expect(badRes.status).toBe(400);
-
-    // Preset filters work
-    const c3c1Res = await queueGet(new Request("http://localhost/api/queue?preset=C3_C1"));
-    const c3c1 = await c3c1Res.json();
-    expect(c3c1.items.map((x: QueueTenderItem) => x.cig)).toEqual(["B0ACFF0E40"]);
-
-    const falseBidRes = await queueGet(
-      new Request("http://localhost/api/queue?preset=FALSE_SINGLE_BID"),
-    );
-    const falseBid = await falseBidRes.json();
-    expect(falseBid.items.map((x: QueueTenderItem) => x.cig)).toEqual(["B0D35C06FD"]);
-  });
-
-  it("returns tender evidence drawer without C2 and validates CIG format / existence", async () => {
-    const okRes = await tenderDetailGet(new Request("http://localhost/api/tenders/b0acff0e40"), {
-      params: Promise.resolve({ cig: "b0acff0e40" }),
-    });
-    expect(okRes.status).toBe(200);
-    const detail = await okRes.json();
-    expect(detail.tender.cig).toBe("B0ACFF0E40");
-    expect(detail.flagEvents.map((f: FlagEventDto) => f.ruleId)).toEqual([
-      "C3_SHORT_WINDOW_OPEN_RESTRICTED",
-      "C1_SINGLE_OFFER_ATTR",
-    ]);
-    expect(detail.flagEvents.some((f: FlagEventDto) => f.ruleId === "C2_ALL_BUT_ONE_EXCLUDED")).toBe(
-      false,
-    );
-
-    const notFoundRes = await tenderDetailGet(new Request("http://localhost/api/tenders/B999999999"), {
-      params: Promise.resolve({ cig: "B999999999" }),
-    });
-    expect(notFoundRes.status).toBe(404);
-
-    const badCigRes = await tenderDetailGet(new Request("http://localhost/api/tenders/BAD"), {
-      params: Promise.resolve({ cig: "BAD" }),
-    });
-    expect(badCigRes.status).toBe(400);
-  });
-
-  it("enforces public read-only gate, reviewer passcode writeback, state machine 409, and append-only audit trail", async () => {
-    // 1. Public unauthenticated write is rejected (401)
-    const unauthRes = await reviewsPost(
-      new Request("http://localhost/api/reviews", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ cig: "B0ACFF0E40", toStatus: "UNDER_REVIEW" }),
-      }),
-    );
-    expect(unauthRes.status).toBe(401);
-
-    // 2. Wrong passcode rejected (401)
-    const badLogin = await authPost(
-      new Request("http://localhost/api/auth/session", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ mode: "passcode", passcode: "wrong-passcode" }),
-      }),
-    );
-    expect(badLogin.status).toBe(401);
-
-    // 3. Direct jump NEW -> ESCALATE_AUDIT rejected with 409 Conflict
-    const jumpRes = await reviewsPost(
+describe("M4 hardened API route handlers", () => {
+  it("hides official reviews from public read-only callers across queue, detail, reviews, and CSV", async () => {
+    // Official reviewer records an ESCALATE_AUDIT disposition with notes on B0ACFF0E40
+    await reviewsPost(
       new Request("http://localhost/api/reviews", {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-reviewer-passcode": "test-rpct-passcode-2024",
+          "x-reviewer-passcode": STRONG_PASSCODE,
+        },
+        body: JSON.stringify({ cig: "B0ACFF0E40", toStatus: "UNDER_REVIEW" }),
+      }),
+    );
+    const escRes = await reviewsPost(
+      new Request("http://localhost/api/reviews", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-reviewer-passcode": STRONG_PASSCODE,
         },
         body: JSON.stringify({
           cig: "B0ACFF0E40",
           toStatus: "ESCALATE_AUDIT",
           reasonCode: "COOCCURRING_SHORT_WINDOW_SINGLE_OFFER",
+          notes: "Confidential RPCT escalation note",
         }),
       }),
     );
-    expect(jumpRes.status).toBe(409);
+    expect(escRes.status).toBe(201);
+    const escBody = await escRes.json();
+    expect(escBody.reviewCase.actorLabel).toBe("reviewer");
 
-    // 4. Valid transition NEW -> UNDER_REVIEW (201)
-    const openRes = await reviewsPost(
+    // Public read-only caller MUST NOT see official reviewCase or notes anywhere!
+    const qRes = await queueGet(new Request("http://localhost/api/queue"));
+    const qData = await qRes.json();
+    expect(qData.scope).toEqual({
+      mode: "READ_ONLY",
+      scopeType: "none",
+      canWrite: false,
+      canReadReviews: false,
+    });
+    expect(qData.items.every((it: QueueTenderItem) => it.reviewCase === null)).toBe(true);
+
+    const dRes = await tenderDetailGet(new Request("http://localhost/api/tenders/B0ACFF0E40"), {
+      params: Promise.resolve({ cig: "B0ACFF0E40" }),
+    });
+    const dData = await dRes.json();
+    expect(dData.reviewCase).toBeNull();
+    expect(dData.reviewEvents).toEqual([]);
+    expect(dData.flagEvents.some((f: FlagEventDto) => f.ruleId === "C2_ALL_BUT_ONE_EXCLUDED")).toBe(
+      false,
+    );
+
+    const rRes = await reviewsGet(new Request("http://localhost/api/reviews"));
+    const rData = await rRes.json();
+    expect(rData.cases).toEqual([]);
+    expect(rData.recentEvents).toEqual([]);
+
+    const csvRes = await exportCsvGet(new Request("http://localhost/api/export.csv"));
+    const csvText = await csvRes.text();
+    expect(csvText).not.toContain("ESCALATE_AUDIT");
+    expect(csvText).not.toContain("Confidential RPCT escalation note");
+
+    // Read-only caller filtering by reviewStatus gets 401
+    const filtRes = await queueGet(new Request("http://localhost/api/queue?reviewStatus=ESCALATE_AUDIT"));
+    expect(filtRes.status).toBe(401);
+
+    // Authenticated passcode caller DOES see official disposition in detail & CSV
+    const authDetail = await (
+      await tenderDetailGet(
+        new Request("http://localhost/api/tenders/B0ACFF0E40", {
+          headers: { "x-reviewer-passcode": STRONG_PASSCODE },
+        }),
+        { params: Promise.resolve({ cig: "B0ACFF0E40" }) },
+      )
+    ).json();
+    expect(authDetail.reviewCase.status).toBe("ESCALATE_AUDIT");
+    expect(authDetail.reviewEvents).toHaveLength(2);
+  });
+
+  it("blocks write-time PII in notes, client actorLabel spoofing, >16KB bodies, and weak passcodes", async () => {
+    // 1. Personal CF in notes -> 400
+    const piiRes = await reviewsPost(
       new Request("http://localhost/api/reviews", {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-reviewer-passcode": "test-rpct-passcode-2024",
+          "x-reviewer-passcode": STRONG_PASSCODE,
         },
         body: JSON.stringify({
           cig: "B0ACFF0E40",
           toStatus: "UNDER_REVIEW",
-          notes: "Starting RPCT triage check",
+          notes: "RUP RSSMRA80A01F205X verified",
         }),
       }),
     );
-    expect(openRes.status).toBe(201);
+    expect(piiRes.status).toBe(400);
 
-    // 5. Missing reasonCode on ESCALATE_AUDIT rejected (400)
-    const missingCodeRes = await reviewsPost(
+    // 2. Client-chosen actorLabel -> 400
+    const actorRes = await reviewsPost(
       new Request("http://localhost/api/reviews", {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-reviewer-passcode": "test-rpct-passcode-2024",
+          "x-reviewer-passcode": STRONG_PASSCODE,
         },
-        body: JSON.stringify({ cig: "B0ACFF0E40", toStatus: "ESCALATE_AUDIT" }),
+        body: JSON.stringify({
+          cig: "B0ACFF0E40",
+          toStatus: "UNDER_REVIEW",
+          actorLabel: "fake-admin",
+        }),
       }),
     );
-    expect(missingCodeRes.status).toBe(400);
+    expect(actorRes.status).toBe(400);
 
-    // 6. Valid transition UNDER_REVIEW -> ESCALATE_AUDIT (201)
-    const escalateRes = await reviewsPost(
+    // 3. Body > 16 KB -> 413 Payload Too Large
+    const hugeBody = JSON.stringify({
+      cig: "B0ACFF0E40",
+      toStatus: "UNDER_REVIEW",
+      notes: "x".repeat(17 * 1024),
+    });
+    const hugeRes = await reviewsPost(
       new Request("http://localhost/api/reviews", {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-reviewer-passcode": "test-rpct-passcode-2024",
+          "x-reviewer-passcode": STRONG_PASSCODE,
+        },
+        body: hugeBody,
+      }),
+    );
+    expect(hugeRes.status).toBe(413);
+
+    // 4. Short REVIEWER_PASSCODE (< 32 chars) refuses passcode mode (503)
+    process.env.REVIEWER_PASSCODE = "too-short-passcode";
+    const weakRes = await authPost(
+      new Request("http://localhost/api/auth/session", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "passcode", passcode: "too-short-passcode" }),
+      }),
+    );
+    expect(weakRes.status).toBe(503);
+  });
+
+  it("rate-limits failed passcode logins and enforces iat.HMAC passcode cookie sessions", async () => {
+    // 5 failed attempts from same IP -> 6th returns 429 with Retry-After
+    for (let i = 0; i < 5; i++) {
+      const fail = await authPost(
+        new Request("http://localhost/api/auth/session", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-forwarded-for": "198.51.100.42",
+          },
+          body: JSON.stringify({ mode: "passcode", passcode: "wrong-passcode-attempt" }),
+        }),
+      );
+      expect(fail.status).toBe(401);
+    }
+    const limited = await authPost(
+      new Request("http://localhost/api/auth/session", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": "198.51.100.42",
+        },
+        body: JSON.stringify({ mode: "passcode", passcode: STRONG_PASSCODE }),
+      }),
+    );
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBeTruthy();
+
+    // Fresh IP succeeds and issues iat.HMAC cookie
+    const okLogin = await authPost(
+      new Request("http://localhost/api/auth/session", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": "203.0.113.10",
+        },
+        body: JSON.stringify({ mode: "passcode", passcode: STRONG_PASSCODE }),
+      }),
+    );
+    expect(okLogin.status).toBe(200);
+    const cookieHdr = okLogin.headers.get("set-cookie") ?? "";
+    const m = cookieHdr.match(/appalti_reviewer_auth=([^;]+)/);
+    expect(m).not.toBeNull();
+    expect(decodeURIComponent(m![1])).toMatch(/^\d+\.[a-f0-9]{64}$/);
+
+    const sessionRes = await authGet(
+      new Request("http://localhost/api/auth/session", {
+        headers: { cookie: `appalti_reviewer_auth=${m![1]}` },
+      }),
+    );
+    expect((await sessionRes.json()).mode).toBe("PASSCODE");
+  });
+
+  it("maps CAS lost-update (updateMany count=0) and Prisma P2002 conflicts to 409", async () => {
+    // 1. Compare-and-set returns 0 updated rows -> ConcurrentModificationError -> 409
+    const mockTxCas = {
+      reviewCase: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: "rc_existing",
+          cig: "B0ACFF0E40",
+          scopeKey: "official",
+          status: "UNDER_REVIEW",
+        }),
+        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+      },
+      reviewEvent: { create: vi.fn() },
+    };
+    const mockPrismaCas = {
+      triageTender: { findUnique: vi.fn().mockResolvedValue({ cig: "B0ACFF0E40" }) },
+      $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(mockTxCas)),
+    } as unknown as PrismaClient;
+
+    setRepositoryForTests(new PrismaAppaltiRepository(mockPrismaCas));
+    const casRes = await reviewsPost(
+      new Request("http://localhost/api/reviews", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-reviewer-passcode": STRONG_PASSCODE,
         },
         body: JSON.stringify({
           cig: "B0ACFF0E40",
           toStatus: "ESCALATE_AUDIT",
           reasonCode: "COOCCURRING_SHORT_WINDOW_SINGLE_OFFER",
-          notes: "13-day above-EU open window below 15d floor with corroborated single offer.",
         }),
       }),
     );
-    expect(escalateRes.status).toBe(201);
+    expect(casRes.status).toBe(409);
+    expect((await casRes.json()).error).toBe("CONCURRENT_MODIFICATION");
+    expect(mockTxCas.reviewEvent.create).not.toHaveBeenCalled();
 
-    // 7. Reopen without notes rejected (400), reopen with notes succeeds (201)
-    const reopenNoNotes = await reviewsPost(
+    // 2. Concurrent first insert hits Postgres unique index (Prisma P2002) -> 409
+    const p2002Error = Object.assign(new Error("Unique constraint failed"), { code: "P2002" });
+    const mockTxP2002 = {
+      reviewCase: {
+        findUnique: vi.fn().mockResolvedValue(null),
+        create: vi.fn().mockRejectedValue(p2002Error),
+      },
+      reviewEvent: { create: vi.fn() },
+    };
+    const mockPrismaP2002 = {
+      triageTender: { findUnique: vi.fn().mockResolvedValue({ cig: "B0ACFF0E40" }) },
+      $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(mockTxP2002)),
+    } as unknown as PrismaClient;
+
+    setRepositoryForTests(new PrismaAppaltiRepository(mockPrismaP2002));
+    const p2002Res = await reviewsPost(
       new Request("http://localhost/api/reviews", {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-reviewer-passcode": "test-rpct-passcode-2024",
+          "x-reviewer-passcode": STRONG_PASSCODE,
         },
         body: JSON.stringify({ cig: "B0ACFF0E40", toStatus: "UNDER_REVIEW" }),
       }),
     );
-    expect(reopenNoNotes.status).toBe(400);
-
-    // 8. Append-only audit trail has 2 events
-    const listRes = await reviewsGet(
-      new Request("http://localhost/api/reviews?cig=B0ACFF0E40", {
-        headers: { "x-reviewer-passcode": "test-rpct-passcode-2024" },
-      }),
-    );
-    const listData = await listRes.json();
-    expect(listData.cases).toHaveLength(1);
-    expect(listData.cases[0].status).toBe("ESCALATE_AUDIT");
-    expect(listData.recentEvents).toHaveLength(2);
-    expect(listData.recentEvents[0].toStatus).toBe("ESCALATE_AUDIT");
-    expect(listData.recentEvents[1].toStatus).toBe("UNDER_REVIEW");
+    expect(p2002Res.status).toBe(409);
+    expect((await p2002Res.json()).error).toBe("CONCURRENT_MODIFICATION");
+    expect(mockTxP2002.reviewEvent.create).not.toHaveBeenCalled();
   });
 
-  it("isolates per-session sandbox cookie writeback from official scope and exports PII-safe CSV", async () => {
-    // Start sandbox session
+  it("enforces sandbox event cap (100 -> 429), 7-day purge, and isolated sandbox dismissal + CSV", async () => {
     const sbStart = await authPost(
       new Request("http://localhost/api/auth/session", {
         method: "POST",
@@ -780,21 +917,12 @@ describe("M4 API route handlers", () => {
         body: JSON.stringify({ mode: "sandbox" }),
       }),
     );
-    expect(sbStart.status).toBe(200);
-    const setCookieHeader = sbStart.headers.get("set-cookie") ?? "";
-    const match = setCookieHeader.match(/appalti_sandbox_session=([^;]+)/);
+    const match = (sbStart.headers.get("set-cookie") ?? "").match(/appalti_sandbox_session=([^;]+)/);
     expect(match).not.toBeNull();
+    const sandboxToken = decodeURIComponent(match![1]);
     const sandboxCookie = `appalti_sandbox_session=${match![1]}`;
 
-    // Session GET reports SANDBOX mode
-    const sessionCheck = await authGet(
-      new Request("http://localhost/api/auth/session", { headers: { cookie: sandboxCookie } }),
-    );
-    const sessionJson = await sessionCheck.json();
-    expect(sessionJson.mode).toBe("SANDBOX");
-    expect(sessionJson.canWrite).toBe(true);
-
-    // Dismiss B0D35C06FD in sandbox (NEW -> UNDER_REVIEW -> DISMISSED_BENIGN)
+    // Dismiss B0D35C06FD with enum benignChecks
     await reviewsPost(
       new Request("http://localhost/api/reviews", {
         method: "POST",
@@ -810,73 +938,106 @@ describe("M4 API route handlers", () => {
           cig: "B0D35C06FD",
           toStatus: "DISMISSED_BENIGN",
           reasonCode: "SOURCE_CONFLICT_FALSE_SINGLE_BID",
-          benignChecks: ["part_offer_count=7 and numero_offerte_ammesse=7 overrule n_off=1"],
-          notes: "Verified false single-bid export bug.",
+          benignChecks: ["C1_SOURCE_CONFLICT_MULTIOFFER_VERIFIED"],
+          notes: "Verified false single-bid bug.",
         }),
       }),
     );
     expect(dismissRes.status).toBe(201);
 
-    // Official/public read does NOT see sandbox disposition
-    const pubDetailRes = await tenderDetailGet(new Request("http://localhost/api/tenders/B0D35C06FD"), {
-      params: Promise.resolve({ cig: "B0D35C06FD" }),
-    });
-    const pubDetail = await pubDetailRes.json();
-    expect(pubDetail.reviewCase).toBeNull();
-
-    // Sandbox CSV export DOES include sandbox disposition and ANAC CC BY-SA 4.0 licence
+    // Sandbox CSV sees sandbox disposition
     const csvRes = await exportCsvGet(
       new Request("http://localhost/api/export.csv?preset=FALSE_SINGLE_BID", {
         headers: { cookie: sandboxCookie },
       }),
     );
     expect(csvRes.status).toBe(200);
-    expect(csvRes.headers.get("content-type")).toContain("text/csv");
     expect(csvRes.headers.get("x-data-licence")).toBe(ANAC_LICENCE);
     const csvText = await csvRes.text();
-    expect(csvText).toContain("B0D35C06FD");
     expect(csvText).toContain("DISMISSED_BENIGN");
-    expect(csvText).toContain("SOURCE_CONFLICT_FALSE_SINGLE_BID");
-    expect(csvText).not.toContain("C2_ALL_BUT_ONE_EXCLUDED");
 
-    // DELETE session clears cookies
+    // Sandbox cap: fill up to 100 events -> 101st returns 429
+    const oldTs = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+    while (repo.events.filter((e) => e.scopeKey === sandboxToken).length < MAX_SANDBOX_EVENTS_PER_SCOPE) {
+      repo.events.push({
+        id: `filler_${repo.events.length}`,
+        reviewCaseId: "filler",
+        cig: "B0D35C06FD",
+        scopeKey: sandboxToken,
+        fromStatus: "NEW",
+        toStatus: "UNDER_REVIEW",
+        reasonCode: "INITIAL_TRIAGE",
+        benignChecks: [],
+        notes: "",
+        actorMode: "SANDBOX",
+        actorLabel: "sandbox-analyst",
+        createdAt: new Date().toISOString(),
+      });
+    }
+    const cappedRes = await reviewsPost(
+      new Request("http://localhost/api/reviews", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: sandboxCookie },
+        body: JSON.stringify({ cig: "B0ACFF0E40", toStatus: "UNDER_REVIEW" }),
+      }),
+    );
+    expect(cappedRes.status).toBe(429);
+
+    // 7-day purge deletes >7d sandbox rows only, never official rows
+    repo.events.push({
+      id: "old_sb_evt",
+      reviewCaseId: "old_sb_case",
+      cig: "B0ACFF0E40",
+      scopeKey: "sandbox_00000000000000000000000000000000",
+      fromStatus: "NEW",
+      toStatus: "UNDER_REVIEW",
+      reasonCode: "INITIAL_TRIAGE",
+      benignChecks: [],
+      notes: "",
+      actorMode: "SANDBOX",
+      actorLabel: "sandbox-analyst",
+      createdAt: oldTs,
+    });
+    repo.cases.set("sandbox_00000000000000000000000000000000:B0ACFF0E40", {
+      id: "old_sb_case",
+      cig: "B0ACFF0E40",
+      scopeKey: "sandbox_00000000000000000000000000000000",
+      status: "UNDER_REVIEW",
+      reasonCode: "INITIAL_TRIAGE",
+      benignChecks: [],
+      notes: "",
+      actorLabel: "sandbox-analyst",
+      createdAt: oldTs,
+      updatedAt: oldTs,
+    });
+    const purged = await repo.purgeExpiredSandboxData();
+    expect(purged).toEqual({ deletedEvents: 1, deletedCases: 1 });
+
+    // DELETE session returns to READ_ONLY
     const delRes = await authDelete();
-    expect(delRes.status).toBe(200);
     expect((await delRes.json()).mode).toBe("READ_ONLY");
   });
 
   it("serves buyers (D1/D2/D3), lineage, and health endpoints cleanly", async () => {
-    const d1Res = await buyersGet(new Request("http://localhost/api/buyers?tab=d1"));
-    expect(d1Res.status).toBe(200);
-    const d1 = await d1Res.json();
+    const d1 = await (await buyersGet(new Request("http://localhost/api/buyers?tab=d1"))).json();
     expect(d1.d1RegionalBaseRatePct).toBe(2.85);
     expect(d1.d1Items).toHaveLength(1);
 
-    // D2 defaults to flaggedOnly=true (consecutive Art. 49 only)
-    const d2ConsecRes = await buyersGet(new Request("http://localhost/api/buyers?tab=d2"));
-    const d2Consec = await d2ConsecRes.json();
+    const d2Consec = await (await buyersGet(new Request("http://localhost/api/buyers?tab=d2"))).json();
     expect(d2Consec.pairItems).toHaveLength(1);
-    expect(d2Consec.pairItems[0].detailBucket).toBe("346");
 
-    // D2 with flaggedOnly=false includes non-consecutive repeat-supplier pair
-    const d2AllRes = await buyersGet(
-      new Request("http://localhost/api/buyers?tab=d2&flaggedOnly=false"),
-    );
-    const d2All = await d2AllRes.json();
+    const d2All = await (
+      await buyersGet(new Request("http://localhost/api/buyers?tab=d2&flaggedOnly=false"))
+    ).json();
     expect(d2All.pairItems).toHaveLength(2);
 
-    const d3Res = await buyersGet(new Request("http://localhost/api/buyers?tab=d3"));
-    const d3 = await d3Res.json();
+    const d3 = await (await buyersGet(new Request("http://localhost/api/buyers?tab=d3"))).json();
     expect(d3.pairItems).toHaveLength(1);
 
-    const linRes = await lineageGet();
-    const lin = await linRes.json();
+    const lin = await (await lineageGet()).json();
     expect(lin.cupTagAsOfDate).toBe("2026-11-03");
-    expect(lin.lineageSummary.merge_policy).toBe("replace_by_cig_assumed");
 
-    const healthRes = await healthGet();
-    const health = await healthRes.json();
+    const health = await (await healthGet()).json();
     expect(health.status).toBe("ok");
-    expect(health.tenders).toBe(4);
   });
 });

@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { resolveAuthFromRequest } from "@/lib/auth";
 import { handleApiError } from "@/lib/errors";
 import { getRepository } from "@/lib/repository";
+import { readJsonBodyWithLimit } from "@/lib/request-body";
 import {
   CreateReviewTransitionSchema,
   ReviewsQuerySchema,
@@ -30,6 +31,7 @@ export async function GET(request: Request) {
         mode: auth.mode,
         scopeType: auth.scopeType,
         canWrite: auth.canWrite,
+        canReadReviews: auth.canReadReviews,
       },
     });
   } catch (err) {
@@ -40,7 +42,7 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   try {
     const auth = resolveAuthFromRequest(request);
-    if (!auth.canWrite || auth.mode === "READ_ONLY") {
+    if (!auth.canWrite || auth.mode === "READ_ONLY" || auth.scopeKey === null) {
       return NextResponse.json(
         {
           error: "WRITE_UNAUTHORIZED",
@@ -51,7 +53,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const rawBody: unknown = await request.json();
+    const rawBody = await readJsonBodyWithLimit(request);
     const input = CreateReviewTransitionSchema.parse(rawBody);
     const repo = getRepository();
 
@@ -69,6 +71,7 @@ export async function POST(request: Request) {
           mode: auth.mode,
           scopeType: auth.scopeType,
           canWrite: auth.canWrite,
+          canReadReviews: auth.canReadReviews,
         },
       },
       { status: 201 },

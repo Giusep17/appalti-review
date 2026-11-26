@@ -48,6 +48,7 @@ const EXPORT_HEADERS = [
   "c1_structural_tag",
   "has_false_single_bid_conflict",
   "is_near_cap_attr",
+  "d2_rotation_status",
   "has_repeat_supplier_attr",
   "c3_below_30d_tier",
   "variant_count",
@@ -57,11 +58,16 @@ const EXPORT_HEADERS = [
   "data_licence",
 ] as const;
 
-export function buildTriageCsv(items: QueueTenderItem[]): string {
+export function buildTriageCsv(
+  items: QueueTenderItem[],
+  options: { includeReviews?: boolean } = {},
+): string {
+  const includeReviews = options.includeReviews ?? false;
   const lines: string[] = [EXPORT_HEADERS.join(",")];
 
   for (const item of items) {
     const visibleRules = item.uiRuleIds.filter((r) => !HIDDEN_RULE_IDS.has(r));
+    const reviewCase = includeReviews ? item.reviewCase : null;
     const rowValues: unknown[] = [
       item.cig,
       item.sourceMonth,
@@ -94,12 +100,13 @@ export function buildTriageCsv(items: QueueTenderItem[]): string {
       item.c1StructuralTag,
       item.hasFalseSingleBidConflict,
       item.isNearCapAttr,
+      item.d2RotationStatus,
       item.hasRepeatSupplierAttr,
       item.c3Below30dTier,
       item.variantCount,
-      item.reviewCase?.status ?? "NEW",
-      item.reviewCase?.reasonCode ?? "",
-      item.reviewCase?.notes ?? "",
+      includeReviews ? (reviewCase?.status ?? "NEW") : "",
+      includeReviews ? (reviewCase?.reasonCode ?? "") : "",
+      includeReviews ? (reviewCase?.notes ?? "") : "",
       ANAC_LICENCE,
     ];
     lines.push(rowValues.map(sanitizeCsvCell).join(","));

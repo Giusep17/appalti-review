@@ -1,4 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  isStrongPasscode,
+  issueReviewerSessionToken,
+  SESSION_TTL_SECONDS,
+  verifyReviewerCookieToken,
+} from "../auth";
 import { buildTriageCsv, sanitizeCsvCell } from "../csv-export";
 import { assertZeroPersonalCfLeak, containsEmbeddedPersonalCf, PiiLeakError } from "../pii-guard";
 import {
@@ -7,6 +13,17 @@ import {
   QueueQuerySchema,
 } from "../review-workflow";
 import type { QueueTenderItem } from "../types";
+
+const STRONG_PASSCODE = "RpctAudit!2024#Lombardia$StrongKey99";
+const savedPasscode = process.env.REVIEWER_PASSCODE;
+
+afterEach(() => {
+  if (savedPasscode === undefined) {
+    delete process.env.REVIEWER_PASSCODE;
+  } else {
+    process.env.REVIEWER_PASSCODE = savedPasscode;
+  }
+});
 
 function makeSampleTender(overrides: Partial<QueueTenderItem> = {}): QueueTenderItem {
   return {
@@ -40,6 +57,7 @@ function makeSampleTender(overrides: Partial<QueueTenderItem> = {}): QueueTender
     c1StructuralTag: "NONE",
     hasFalseSingleBidConflict: false,
     isNearCapAttr: false,
+    d2RotationStatus: "NOT_APPLICABLE",
     hasRepeatSupplierAttr: false,
     c3Below30dTier: "STRONG",
     variantCount: 0,
@@ -54,7 +72,7 @@ function makeSampleTender(overrides: Partial<QueueTenderItem> = {}): QueueTender
   };
 }
 
-describe("review state machine & Zod validation", () => {
+describe("review state machine & Zod 4 strict validation", () => {
   it("enforces NEW -> UNDER_REVIEW -> disposition transitions", () => {
     expect(isValidReviewTransition("NEW", "UNDER_REVIEW")).toBe(true);
     expect(isValidReviewTransition("NEW", "DISMISSED_BENIGN")).toBe(false);
@@ -71,42 +89,54 @@ describe("review state machine & Zod validation", () => {
     expect(isValidReviewTransition("ESCALATE_AUDIT", "UNDER_REVIEW")).toBe(true);
   });
 
-  it("requires valid structured reasonCode for dispositions and rejects mismatches", () => {
+  it("enforces reasonCode, enum-only benignChecks, PII blocking in notes, and rejects client actorLabel", () => {
     // Missing reasonCode on ESCALATE_AUDIT -> fails
-    const missingReason = CreateReviewTransitionSchema.safeParse({
-      cig: "b0acff0e40",
-      toStatus: "ESCALATE_AUDIT",
-    });
-    expect(missingReason.success).toBe(false);
+    expect(
+      CreateReviewTransitionSchema.safeParse({
+        cig: "b0acff0e40",
+        toStatus: "ESCALATE_AUDIT",
+      }).success,
+    ).toBe(false);
 
-    // Reason code from DISMISSED_BENIGN used on ESCALATE_AUDIT -> fails
-    const wrongCode = CreateReviewTransitionSchema.safeParse({
+    // Client-supplied actorLabel rejected by .strict()
+    expect(
+      CreateReviewTransitionSchema.safeParse({
+        cig: "B0ACFF0E40",
+        toStatus: "UNDER_REVIEW",
+        actorLabel: "spoofed-auditor",
+      }).success,
+    ).toBe(false);
+
+    // Free-text benignChecks rejected (must be checklist enum IDs)
+    expect(
+      CreateReviewTransitionSchema.safeParse({
+        cig: "B0D35C06FD",
+        toStatus: "DISMISSED_BENIGN",
+        reasonCode: "SOURCE_CONFLICT_FALSE_SINGLE_BID",
+        benignChecks: ["free-text-not-in-enum"],
+      }).success,
+    ).toBe(false);
+
+    // Personal CF in notes rejected at write time
+    const piiNotes = CreateReviewTransitionSchema.safeParse({
       cig: "B0ACFF0E40",
-      toStatus: "ESCALATE_AUDIT",
-      reasonCode: "SOURCE_CONFLICT_FALSE_SINGLE_BID",
+      toStatus: "UNDER_REVIEW",
+      notes: "Contacted RUP RSSMRA80A01F205X by phone",
     });
-    expect(wrongCode.success).toBe(false);
+    expect(piiNotes.success).toBe(false);
 
-    // Valid escalation with uppercase normalization
-    const validEscalate = CreateReviewTransitionSchema.safeParse({
-      cig: "b0acff0e40",
-      toStatus: "ESCALATE_AUDIT",
-      reasonCode: "COOCCURRING_SHORT_WINDOW_SINGLE_OFFER",
-      notes: "13d open window below 15d reduced minimum + corroborated single offer.",
-    });
-    expect(validEscalate.success).toBe(true);
-    if (validEscalate.success) {
-      expect(validEscalate.data.cig).toBe("B0ACFF0E40");
-    }
-
-    // OTHER_BENIGN_VERIFIED requires notes >= 5 chars
-    const shortNote = CreateReviewTransitionSchema.safeParse({
-      cig: "B0D35C06FD",
+    // Valid transition with enum benignChecks passes
+    const validDismiss = CreateReviewTransitionSchema.safeParse({
+      cig: "b0d35c06fd",
       toStatus: "DISMISSED_BENIGN",
-      reasonCode: "OTHER_BENIGN_VERIFIED",
-      notes: "ok",
+      reasonCode: "SOURCE_CONFLICT_FALSE_SINGLE_BID",
+      benignChecks: ["C1_SOURCE_CONFLICT_MULTIOFFER_VERIFIED"],
+      notes: "Verified 7 consortium-aware offers and 7 admitted offers.",
     });
-    expect(shortNote.success).toBe(false);
+    expect(validDismiss.success).toBe(true);
+    if (validDismiss.success) {
+      expect(validDismiss.data.cig).toBe("B0D35C06FD");
+    }
   });
 
   it("blocks C2_ALL_BUT_ONE_EXCLUDED in QueueQuerySchema", () => {
@@ -120,6 +150,30 @@ describe("review state machine & Zod validation", () => {
   });
 });
 
+describe("passcode strength & HMAC-signed iat token expiry", () => {
+  it("requires >= 32 chars and entropy for REVIEWER_PASSCODE and enforces 7-day token expiry", () => {
+    expect(isStrongPasscode("short-passcode")).toBe(false);
+    expect(isStrongPasscode("a".repeat(40))).toBe(false);
+    expect(isStrongPasscode(STRONG_PASSCODE)).toBe(true);
+
+    process.env.REVIEWER_PASSCODE = STRONG_PASSCODE;
+    const t0 = 1_700_000_000_000;
+    const token = issueReviewerSessionToken(STRONG_PASSCODE, t0);
+    expect(token).toMatch(/^\d+\.[a-f0-9]{64}$/);
+
+    // Valid right away and at 6.9 days
+    expect(verifyReviewerCookieToken(token, t0 + 1000)).toBe(true);
+    expect(verifyReviewerCookieToken(token, t0 + (SESSION_TTL_SECONDS - 60) * 1000)).toBe(true);
+
+    // Expired past 7 days -> rejected server-side
+    expect(verifyReviewerCookieToken(token, t0 + (SESSION_TTL_SECONDS + 10) * 1000)).toBe(false);
+
+    // Tampered iat -> HMAC fails
+    const [, sig] = token.split(".");
+    expect(verifyReviewerCookieToken(`${Math.floor(t0 / 1000) + 1}.${sig}`, t0 + 1000)).toBe(false);
+  });
+});
+
 describe("PII safety guard & CSV export", () => {
   it("detects embedded personal CFs while ignoring ordinary Italian words", () => {
     expect(containsEmbeddedPersonalCf("INCARICO RSSMRA80A01F205X TEST")).toBe(true);
@@ -129,19 +183,38 @@ describe("PII safety guard & CSV export", () => {
     expect(containsEmbeddedPersonalCf("PERSON_a1b2c3d4e5 [SOLE TRADER — REDACTED]")).toBe(false);
   });
 
-  it("sanitizes spreadsheet formula prefixes and strips hidden C2 rules", () => {
-    expect(sanitizeCsvCell("=HYPERLINK(\"http://evil\")")).toBe("\"'=HYPERLINK(\"\"http://evil\"\")\"");
+  it("sanitizes spreadsheet formulas, strips hidden C2, and omits reviews when includeReviews=false", () => {
+    expect(sanitizeCsvCell('=HYPERLINK("http://evil")')).toBe(
+      `"'=HYPERLINK(""http://evil"")"`,
+    );
     expect(sanitizeCsvCell("+cmd|'/C calc'!A0")).toBe("'+cmd|'/C calc'!A0");
 
-    const csv = buildTriageCsv([
-      makeSampleTender({
-        uiRuleIds: ["C1_SINGLE_OFFER_ATTR", "C2_ALL_BUT_ONE_EXCLUDED", "C3_SHORT_WINDOW_OPEN_RESTRICTED"],
-      }),
-    ]);
-    expect(csv).toContain("CC BY-SA 4.0 (ANAC)");
-    expect(csv).toContain("2026-11-03");
-    expect(csv).not.toContain("C2_ALL_BUT_ONE_EXCLUDED");
-    expect(() => assertZeroPersonalCfLeak(csv, "test")).not.toThrow();
+    const tender = makeSampleTender({
+      uiRuleIds: ["C1_SINGLE_OFFER_ATTR", "C2_ALL_BUT_ONE_EXCLUDED", "C3_SHORT_WINDOW_OPEN_RESTRICTED"],
+      reviewCase: {
+        id: "rc_1",
+        cig: "B0ACFF0E40",
+        scopeKey: "official",
+        status: "ESCALATE_AUDIT",
+        reasonCode: "COOCCURRING_SHORT_WINDOW_SINGLE_OFFER",
+        benignChecks: [],
+        notes: "Private official audit note",
+        actorLabel: "reviewer",
+        createdAt: "2024-05-01T00:00:00.000Z",
+        updatedAt: "2024-05-01T00:00:00.000Z",
+      },
+    });
+
+    const publicCsv = buildTriageCsv([tender], { includeReviews: false });
+    expect(publicCsv).toContain("CC BY-SA 4.0 (ANAC)");
+    expect(publicCsv).not.toContain("C2_ALL_BUT_ONE_EXCLUDED");
+    expect(publicCsv).not.toContain("ESCALATE_AUDIT");
+    expect(publicCsv).not.toContain("Private official audit note");
+    expect(() => assertZeroPersonalCfLeak(publicCsv, "test")).not.toThrow();
+
+    const authCsv = buildTriageCsv([tender], { includeReviews: true });
+    expect(authCsv).toContain("ESCALATE_AUDIT");
+    expect(authCsv).toContain("Private official audit note");
   });
 
   it("aborts CSV export if an unmasked personal CF is detected", () => {

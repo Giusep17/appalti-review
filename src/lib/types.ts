@@ -1,5 +1,7 @@
 import type { AuthMode, ScopeType } from "./auth";
+import type { D2RotationStatus } from "./constants";
 import type {
+  BenignCheckId,
   BuyersQuery,
   CreateReviewTransitionInput,
   QueueQuery,
@@ -13,7 +15,7 @@ export interface ReviewCaseDto {
   scopeKey: string;
   status: ReviewStatus;
   reasonCode: string | null;
-  benignChecks: string[];
+  benignChecks: BenignCheckId[];
   notes: string;
   actorLabel: string;
   createdAt: string;
@@ -28,7 +30,7 @@ export interface ReviewEventDto {
   fromStatus: ReviewStatus | null;
   toStatus: ReviewStatus;
   reasonCode: string | null;
-  benignChecks: string[];
+  benignChecks: BenignCheckId[];
   notes: string;
   actorMode: string;
   actorLabel: string;
@@ -66,6 +68,7 @@ export interface QueueTenderItem {
   c1StructuralTag: string;
   hasFalseSingleBidConflict: boolean;
   isNearCapAttr: boolean;
+  d2RotationStatus: D2RotationStatus;
   hasRepeatSupplierAttr: boolean;
   c3Below30dTier: string;
   variantCount: number;
@@ -145,17 +148,20 @@ export interface BuyerSupplierPatternDto {
   flaggedCigs: string[];
 }
 
+export interface ScopeSummaryDto {
+  mode: AuthMode;
+  scopeType: ScopeType;
+  canWrite: boolean;
+  canReadReviews: boolean;
+}
+
 export interface QueueResponsePayload {
   items: QueueTenderItem[];
   total: number;
   page: number;
   pageSize: number;
   totalPages: number;
-  scope: {
-    mode: AuthMode;
-    scopeType: ScopeType;
-    canWrite: boolean;
-  };
+  scope: ScopeSummaryDto;
   provenance: {
     licence: string;
     analyticCutoff: string;
@@ -210,13 +216,16 @@ export interface ReviewTransitionResult {
 
 export interface AppaltiRepository {
   healthCheck(): Promise<{ ok: boolean; tenderCount: number; artifactCount: number }>;
-  queryQueue(query: QueueQuery, scopeKey: string): Promise<{ items: QueueTenderItem[]; total: number }>;
-  getTenderDetail(cig: string, scopeKey: string): Promise<TenderDetailPayload | null>;
+  queryQueue(
+    query: QueueQuery,
+    scopeKey: string | null,
+  ): Promise<{ items: QueueTenderItem[]; total: number }>;
+  getTenderDetail(cig: string, scopeKey: string | null): Promise<TenderDetailPayload | null>;
   queryBuyers(query: BuyersQuery): Promise<BuyersResponsePayload>;
   getLineage(): Promise<LineageResponsePayload>;
   listReviews(
     query: ReviewsQuery,
-    scopeKey: string,
+    scopeKey: string | null,
   ): Promise<{ cases: ReviewCaseDto[]; recentEvents: ReviewEventDto[]; total: number }>;
   applyReviewTransition(params: {
     input: CreateReviewTransitionInput;
@@ -224,5 +233,10 @@ export interface AppaltiRepository {
     actorMode: "PASSCODE" | "SANDBOX";
     actorLabel: string;
   }): Promise<ReviewTransitionResult>;
-  exportQueueRows(query: QueueQuery, scopeKey: string, maxRows: number): Promise<QueueTenderItem[]>;
+  purgeExpiredSandboxData(nowMs?: number): Promise<{ deletedEvents: number; deletedCases: number }>;
+  exportQueueRows(
+    query: QueueQuery,
+    scopeKey: string | null,
+    maxRows: number,
+  ): Promise<QueueTenderItem[]>;
 }

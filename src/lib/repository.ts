@@ -5,16 +5,24 @@ import {
   CUP_TAG_AS_OF_DATE,
   DEFAULT_D1_REGIONAL_BASE_RATE_PCT,
   HIDDEN_RULE_IDS,
+  MAX_SANDBOX_EVENTS_PER_SCOPE,
+  SANDBOX_RETENTION_DAYS,
+  type D2RotationStatus,
 } from "./constants";
 import {
+  ConcurrentModificationError,
   DomainValidationError,
+  isPrismaUniqueConstraintError,
+  SandboxQuotaError,
   TenderNotFoundError,
   TransitionConflictError,
 } from "./errors";
 import { getPrismaClient } from "./prisma";
 import {
   ALLOWED_TRANSITIONS,
+  BENIGN_CHECK_IDS,
   isValidReviewTransition,
+  type BenignCheckId,
   type BuyersQuery,
   type CreateReviewTransitionInput,
   type QueueQuery,
@@ -37,6 +45,8 @@ import type {
   TenderWinnerDto,
 } from "./types";
 
+const BENIGN_CHECK_SET = new Set<string>(BENIGN_CHECK_IDS);
+
 function formatDateOnly(val: Date | null): string | null {
   if (!val) return null;
   return val.toISOString().slice(0, 10);
@@ -45,6 +55,10 @@ function formatDateOnly(val: Date | null): string | null {
 function asStringArray(val: unknown): string[] {
   if (!Array.isArray(val)) return [];
   return val.filter((x): x is string => typeof x === "string");
+}
+
+function asBenignCheckIds(val: unknown): BenignCheckId[] {
+  return asStringArray(val).filter((x): x is BenignCheckId => BENIGN_CHECK_SET.has(x));
 }
 
 function asRecord(val: unknown): Record<string, unknown> {
@@ -72,7 +86,7 @@ function mapReviewCase(row: {
     scopeKey: row.scopeKey,
     status: row.status as ReviewStatus,
     reasonCode: row.reasonCode,
-    benignChecks: asStringArray(row.benignChecksJson),
+    benignChecks: asBenignCheckIds(row.benignChecksJson),
     notes: row.notes,
     actorLabel: row.actorLabel,
     createdAt: row.createdAt.toISOString(),
@@ -102,7 +116,7 @@ function mapReviewEvent(row: {
     fromStatus: (row.fromStatus as ReviewStatus | null) ?? null,
     toStatus: row.toStatus as ReviewStatus,
     reasonCode: row.reasonCode,
-    benignChecks: asStringArray(row.benignChecksJson),
+    benignChecks: asBenignCheckIds(row.benignChecksJson),
     notes: row.notes,
     actorMode: row.actorMode,
     actorLabel: row.actorLabel,
@@ -142,6 +156,7 @@ function mapQueueTender(
     c1StructuralTag: string;
     hasFalseSingleBidConflict: boolean;
     isNearCapAttr: boolean;
+    d2RotationStatus: string;
     hasRepeatSupplierAttr: boolean;
     c3Below30dTier: string;
     variantCount: number;
@@ -185,6 +200,7 @@ function mapQueueTender(
     c1StructuralTag: row.c1StructuralTag,
     hasFalseSingleBidConflict: row.hasFalseSingleBidConflict,
     isNearCapAttr: row.isNearCapAttr,
+    d2RotationStatus: row.d2RotationStatus as D2RotationStatus,
     hasRepeatSupplierAttr: row.hasRepeatSupplierAttr,
     c3Below30dTier: row.c3Below30dTier,
     variantCount: row.variantCount,
@@ -211,7 +227,7 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
 
   private async buildQueueWhere(
     query: QueueQuery,
-    scopeKey: string,
+    scopeKey: string | null,
   ): Promise<Prisma.TriageTenderWhereInput> {
     const andClauses: Prisma.TriageTenderWhereInput[] = [];
 
@@ -270,6 +286,10 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
       andClauses.push({ c1ProvenanceBadge: query.c1Badge });
     }
 
+    if (query.d2Status) {
+      andClauses.push({ d2RotationStatus: query.d2Status });
+    }
+
     if (query.buyerKey) {
       andClauses.push({ buyerKey: query.buyerKey });
     }
@@ -297,7 +317,8 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
       });
     }
 
-    if (query.reviewStatus !== "ALL") {
+    // Read-only callers (`scopeKey === null`) never touch `review_cases`.
+    if (scopeKey !== null && query.reviewStatus !== "ALL") {
       if (query.reviewStatus === "NEW") {
         const touched = await this.prisma.reviewCase.findMany({
           where: { scopeKey, status: { not: "NEW" } },
@@ -329,7 +350,7 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
 
   async queryQueue(
     query: QueueQuery,
-    scopeKey: string,
+    scopeKey: string | null,
   ): Promise<{ items: QueueTenderItem[]; total: number }> {
     const where = await this.buildQueueWhere(query, scopeKey);
     const skip = (query.page - 1) * query.pageSize;
@@ -346,7 +367,7 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
 
     const cigs = rows.map((r) => r.cig);
     const reviewCases =
-      cigs.length > 0
+      scopeKey !== null && cigs.length > 0
         ? await this.prisma.reviewCase.findMany({
             where: { scopeKey, cig: { in: cigs } },
           })
@@ -361,7 +382,7 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
 
   async exportQueueRows(
     query: QueueQuery,
-    scopeKey: string,
+    scopeKey: string | null,
     maxRows: number,
   ): Promise<QueueTenderItem[]> {
     const where = await this.buildQueueWhere(query, scopeKey);
@@ -372,7 +393,7 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
     });
     const cigs = rows.map((r) => r.cig);
     const reviewCases =
-      cigs.length > 0
+      scopeKey !== null && cigs.length > 0
         ? await this.prisma.reviewCase.findMany({
             where: { scopeKey, cig: { in: cigs } },
           })
@@ -401,7 +422,10 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
     return { baseRatePct, buyerThresholdPct };
   }
 
-  async getTenderDetail(cig: string, scopeKey: string): Promise<TenderDetailPayload | null> {
+  async getTenderDetail(
+    cig: string,
+    scopeKey: string | null,
+  ): Promise<TenderDetailPayload | null> {
     const normalizedCig = cig.trim().toUpperCase();
     const tenderRow = await this.prisma.triageTender.findUnique({
       where: { cig: normalizedCig },
@@ -444,13 +468,17 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
         },
         orderBy: [{ isFlagged: "desc" }, { totalValue: "desc" }],
       }),
-      this.prisma.reviewCase.findUnique({
-        where: { cig_scopeKey: { cig: normalizedCig, scopeKey } },
-      }),
-      this.prisma.reviewEvent.findMany({
-        where: { cig: normalizedCig, scopeKey },
-        orderBy: { createdAt: "desc" },
-      }),
+      scopeKey !== null
+        ? this.prisma.reviewCase.findUnique({
+            where: { cig_scopeKey: { cig: normalizedCig, scopeKey } },
+          })
+        : Promise.resolve(null),
+      scopeKey !== null
+        ? this.prisma.reviewEvent.findMany({
+            where: { cig: normalizedCig, scopeKey },
+            orderBy: { createdAt: "desc" },
+          })
+        : Promise.resolve([]),
       this.getD1RegionalRates(),
     ]);
 
@@ -677,8 +705,13 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
 
   async listReviews(
     query: ReviewsQuery,
-    scopeKey: string,
+    scopeKey: string | null,
   ): Promise<{ cases: ReviewCaseDto[]; recentEvents: ReviewEventDto[]; total: number }> {
+    // Public read-only callers NEVER read official review cases or notes.
+    if (scopeKey === null) {
+      return { cases: [], recentEvents: [], total: 0 };
+    }
+
     const caseWhere: Prisma.ReviewCaseWhereInput = { scopeKey };
     if (query.cig) caseWhere.cig = query.cig;
     if (query.status !== "ALL") caseWhere.status = query.status;
@@ -723,52 +756,70 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
       throw new TenderNotFoundError(input.cig);
     }
 
-    return this.prisma.$transaction(async (tx) => {
-      const existing = await tx.reviewCase.findUnique({
-        where: { cig_scopeKey: { cig: input.cig, scopeKey } },
-      });
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        if (actorMode === "SANDBOX") {
+          const eventCount = await tx.reviewEvent.count({
+            where: { scopeKey },
+          });
+          if (eventCount >= MAX_SANDBOX_EVENTS_PER_SCOPE) {
+            throw new SandboxQuotaError(MAX_SANDBOX_EVENTS_PER_SCOPE);
+          }
+        }
 
-      const fromStatus: ReviewStatus = (existing?.status as ReviewStatus) ?? "NEW";
-      if (!isValidReviewTransition(fromStatus, input.toStatus)) {
-        throw new TransitionConflictError(
-          fromStatus,
-          input.toStatus,
-          ALLOWED_TRANSITIONS[fromStatus],
-        );
-      }
+        const existing = await tx.reviewCase.findUnique({
+          where: { cig_scopeKey: { cig: input.cig, scopeKey } },
+        });
 
-      if (
-        (fromStatus === "DISMISSED_BENIGN" || fromStatus === "ESCALATE_AUDIT") &&
-        input.toStatus === "UNDER_REVIEW" &&
-        input.notes.trim().length < 5
-      ) {
-        throw new DomainValidationError(
-          "notes (>= 5 characters) are required when reopening a finalized review case",
-          "notes",
-        );
-      }
+        const fromStatus: ReviewStatus = (existing?.status as ReviewStatus) ?? "NEW";
+        if (!isValidReviewTransition(fromStatus, input.toStatus)) {
+          throw new TransitionConflictError(
+            fromStatus,
+            input.toStatus,
+            ALLOWED_TRANSITIONS[fromStatus],
+          );
+        }
 
-      const effectiveReason =
-        input.reasonCode ??
-        (input.toStatus === "UNDER_REVIEW"
-          ? fromStatus === "NEW"
-            ? "INITIAL_TRIAGE"
-            : "REOPENED_FOR_REVIEW"
-          : null);
-      const effectiveActor = input.actorLabel ?? actorLabel;
+        if (
+          (fromStatus === "DISMISSED_BENIGN" || fromStatus === "ESCALATE_AUDIT") &&
+          input.toStatus === "UNDER_REVIEW" &&
+          input.notes.trim().length < 5
+        ) {
+          throw new DomainValidationError(
+            "notes (>= 5 characters) are required when reopening a finalized review case",
+            "notes",
+          );
+        }
 
-      const updatedCase = existing
-        ? await tx.reviewCase.update({
-            where: { id: existing.id },
+        const effectiveReason =
+          input.reasonCode ??
+          (input.toStatus === "UNDER_REVIEW"
+            ? fromStatus === "NEW"
+              ? "INITIAL_TRIAGE"
+              : "REOPENED_FOR_REVIEW"
+            : null);
+
+        let updatedCase;
+        if (existing) {
+          // Compare-and-set update prevents lost updates under READ COMMITTED concurrency
+          const cas = await tx.reviewCase.updateMany({
+            where: { id: existing.id, status: fromStatus },
             data: {
               status: input.toStatus,
               reasonCode: effectiveReason,
               benignChecksJson: input.benignChecks,
               notes: input.notes,
-              actorLabel: effectiveActor,
+              actorLabel,
             },
-          })
-        : await tx.reviewCase.create({
+          });
+          if (cas.count === 0) {
+            throw new ConcurrentModificationError(input.cig);
+          }
+          updatedCase = await tx.reviewCase.findUniqueOrThrow({
+            where: { id: existing.id },
+          });
+        } else {
+          updatedCase = await tx.reviewCase.create({
             data: {
               cig: input.cig,
               scopeKey,
@@ -776,30 +827,62 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
               reasonCode: effectiveReason,
               benignChecksJson: input.benignChecks,
               notes: input.notes,
-              actorLabel: effectiveActor,
+              actorLabel,
             },
           });
+        }
 
-      const createdEvent = await tx.reviewEvent.create({
-        data: {
-          reviewCaseId: updatedCase.id,
-          cig: input.cig,
-          scopeKey,
-          fromStatus,
-          toStatus: input.toStatus,
-          reasonCode: effectiveReason,
-          benignChecksJson: input.benignChecks,
-          notes: input.notes,
-          actorMode,
-          actorLabel: effectiveActor,
-        },
+        const createdEvent = await tx.reviewEvent.create({
+          data: {
+            reviewCaseId: updatedCase.id,
+            cig: input.cig,
+            scopeKey,
+            fromStatus,
+            toStatus: input.toStatus,
+            reasonCode: effectiveReason,
+            benignChecksJson: input.benignChecks,
+            notes: input.notes,
+            actorMode,
+            actorLabel,
+          },
+        });
+
+        return {
+          reviewCase: mapReviewCase(updatedCase),
+          event: mapReviewEvent(createdEvent),
+        };
       });
+    } catch (err) {
+      if (isPrismaUniqueConstraintError(err)) {
+        throw new ConcurrentModificationError(input.cig);
+      }
+      throw err;
+    }
+  }
 
-      return {
-        reviewCase: mapReviewCase(updatedCase),
-        event: mapReviewEvent(createdEvent),
-      };
+  async purgeExpiredSandboxData(
+    nowMs: number = Date.now(),
+  ): Promise<{ deletedEvents: number; deletedCases: number }> {
+    const cutoff = new Date(nowMs - SANDBOX_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+    // Delete expired sandbox events first (allowed by Postgres trigger for >7d sandbox_% rows),
+    // then clean up expired sandbox cases that no longer have any active events.
+    const deletedEventsRes = await this.prisma.reviewEvent.deleteMany({
+      where: {
+        scopeKey: { startsWith: "sandbox_" },
+        createdAt: { lt: cutoff },
+      },
     });
+    const deletedCasesRes = await this.prisma.reviewCase.deleteMany({
+      where: {
+        scopeKey: { startsWith: "sandbox_" },
+        updatedAt: { lt: cutoff },
+        events: { none: {} },
+      },
+    });
+    return {
+      deletedEvents: deletedEventsRes.count,
+      deletedCases: deletedCasesRes.count,
+    };
   }
 }
 

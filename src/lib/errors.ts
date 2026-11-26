@@ -28,6 +28,17 @@ export class TransitionConflictError extends Error {
   }
 }
 
+export class ConcurrentModificationError extends Error {
+  readonly cig: string;
+  constructor(cig: string) {
+    super(
+      `Concurrent review update detected for CIG "${cig}". Refresh the latest review state and retry.`,
+    );
+    this.name = "ConcurrentModificationError";
+    this.cig = cig;
+  }
+}
+
 export class DomainValidationError extends Error {
   readonly field?: string;
   constructor(message: string, field?: string) {
@@ -37,7 +48,58 @@ export class DomainValidationError extends Error {
   }
 }
 
+export class PayloadTooLargeError extends Error {
+  readonly maxBytes: number;
+  constructor(maxBytes: number) {
+    super(`Request body exceeds the ${maxBytes}-byte limit`);
+    this.name = "PayloadTooLargeError";
+    this.maxBytes = maxBytes;
+  }
+}
+
+export class SandboxQuotaError extends Error {
+  readonly maxEvents: number;
+  constructor(maxEvents: number) {
+    super(
+      `Sandbox session reached its limit of ${maxEvents} audit events. Start a new sandbox session or use reviewer passcode mode.`,
+    );
+    this.name = "SandboxQuotaError";
+    this.maxEvents = maxEvents;
+  }
+}
+
+export function isPrismaUniqueConstraintError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "P2002"
+  );
+}
+
 export function handleApiError(err: unknown): NextResponse {
+  if (err instanceof PayloadTooLargeError) {
+    return NextResponse.json(
+      {
+        error: "PAYLOAD_TOO_LARGE",
+        message: err.message,
+        maxBytes: err.maxBytes,
+      },
+      { status: 413 },
+    );
+  }
+
+  if (err instanceof SandboxQuotaError) {
+    return NextResponse.json(
+      {
+        error: "SANDBOX_QUOTA_EXCEEDED",
+        message: err.message,
+        maxEvents: err.maxEvents,
+      },
+      { status: 429 },
+    );
+  }
+
   if (err instanceof ZodError) {
     return NextResponse.json(
       {
@@ -82,6 +144,19 @@ export function handleApiError(err: unknown): NextResponse {
         fromStatus: err.fromStatus,
         toStatus: err.toStatus,
         allowedNext: err.allowedNext,
+      },
+      { status: 409 },
+    );
+  }
+
+  if (err instanceof ConcurrentModificationError || isPrismaUniqueConstraintError(err)) {
+    return NextResponse.json(
+      {
+        error: "CONCURRENT_MODIFICATION",
+        message:
+          err instanceof ConcurrentModificationError
+            ? err.message
+            : "Concurrent write conflict detected. Refresh the latest state and retry.",
       },
       { status: 409 },
     );

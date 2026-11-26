@@ -23,7 +23,7 @@ LINEAGE_JSON = REPO_ROOT / "data" / "lineage_summary.json"
 
 
 def _create_synthetic_rule_db(db_path: Path) -> None:
-    """Create a minimal silver DuckDB testing D2 consecutive logic and C3 procedure-value tiers."""
+    """Create a minimal silver DuckDB testing D2 sequence/NOT_EVALUABLE and C3 procedure scoring."""
     con = duckdb.connect(str(db_path))
     con.execute("""
         CREATE TABLE tenders (
@@ -62,45 +62,42 @@ def _create_synthetic_rule_db(db_path: Path) -> None:
         CREATE TABLE cup_tags (cig VARCHAR, cup VARCHAR, source_as_of_date DATE);
     """)
 
-    # D2 test cases for buyer B1:
-    # - 3-digit CPV 451:
-    #   * D101 (Jan 01, G1) -> SUP_A
-    #   * D102 (Jan 05, G2) -> SUP_A (CONSECUTIVE! Must fire D2A_ROTATION_VERIFIED_CPV)
-    #   * D103 (Jan 06, G2) -> SUP_A (same numero_gara G2 as D102 -> same consecutive procedure G2)
-    # - 3-digit CPV 452 (same 2-digit div 45, different 3-digit group!):
-    #   * D104 (Jan 03, G3) -> SUP_B (intervenes in 2-digit 45, does NOT break 451 consecutive!)
-    # - 3-digit CPV 722 (non-consecutive repeat: A -> B -> A):
-    #   * D201 (Jan 01, G4) -> SUP_A
-    #   * D202 (Jan 10, G5) -> SUP_B
-    #   * D203 (Jan 20, G6) -> SUP_A (NOT consecutive! Only repeat attribute, zero D2A flag!)
-    # - Under EUR 5k exempt:
-    #   * D301 (Jan 01, G7, €4000) -> SUP_A
-    #   * D302 (Jan 05, G8, €4000) -> SUP_A (exempt < 5k)
-    # - D2-B placeholder CPV 99999999 (consecutive SERVIZI):
-    #   * D401 (Jan 01, G9, CPV 99999999) -> SUP_C
-    #   * D402 (Jan 10, G10, CPV 99999999) -> SUP_C (CONSECUTIVE D2B secondary flag)
+    # D2 test cases for buyer 01111111111 (all awards ordered; >=5k applied to CURRENT award only):
+    # 1. CPV3=451: D101 (€10k, NOT_EVALUABLE) -> D102 (€10k, CONSECUTIVE_FLAGGED); D104 is 452 so doesn't break 451
+    # 2. CPV3=722: D201 (€10k, A) -> D202 (€3k <5k, B) -> D203 (€10k, A)
+    #    Because D202 (<5k) stays in sequence, D203's predecessor is B -> ROTATED_DIFFERENT_SUPPLIER (NOT flagged!)
+    # 3. CPV3=791: D301 (€3k <5k, A, EXEMPT_LT_5K) -> D302 (€10k, A, CONSECUTIVE_FLAGGED!) -> D303 (€3k <5k, A, EXEMPT_LT_5K)
+    # 4. D2-B placeholder CPV 99999999 (SERVIZI): D401 (€12k, C, NOT_EVALUABLE) -> D402 (€12k, C, CONSECUTIVE_FLAGGED)
+    # 5. D501 (€200k, D) so SUP_A stays below 50% D3 concentration
     #
     # C3 test cases (PROCEDURA APERTA, SETTORI ORDINARI SERVIZI -> EU threshold €221,000):
-    # - C301: lot €100k < EU, BUT importo_complessivo_gara €500k >= EU! window=12d -> STRONG
-    # - C302: lot €300k >= EU, window=20d -> MODERATE
-    # - C303: lot €300k >= EU, window=27d -> WEAK (secondary only, not primary!)
-    # - C304..C313: 10 baseline 40d open tenders so p10 > 29d isn't triggered for C303
+    # - Multi-lot procedure GC1 (buyer 02222222222, 3 lots, total €500k >= EU, lot €100k each, mixed windows 12d & 18d):
+    #   * C301A (12d), C301B (18d), C301C (18d) -> MUST score ONCE as 1 STRONG procedure on C301A!
+    # - Buyer collision test: buyer 03333333333 ALSO uses numero_gara='GC1' with 40d -> separate procedure!
+    # - GC2 (buyer 02222222222, 1 lot, €300k, 20d) -> MODERATE (primary)
+    # - GC3 (buyer 02222222222, 1 lot, €300k, 27d) -> WEAK (secondary only)
+    # - Sub-EU 18d + twenty 40d baseline procedures so p10 sits <= 18d and 27d is WEAK-only
     tenders_rows = [
         ("D101", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "LAVORI", "L1", "G1", "G1", "45110000-1", "45", "SETTORI ORDINARI", 10000, 10000, "2024-01-01", "2024-01-01", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
         ("D104", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "LAVORI", "L4", "G3", "G3", "45210000-2", "45", "SETTORI ORDINARI", 10000, 10000, "2024-01-03", "2024-01-03", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
         ("D102", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "LAVORI", "L2", "G2", "G2", "45110000-1", "45", "SETTORI ORDINARI", 10000, 10000, "2024-01-05", "2024-01-05", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
         ("D201", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "SERVIZI", "S1", "G4", "G4", "72200000-7", "72", "SETTORI ORDINARI", 10000, 10000, "2024-01-01", "2024-01-01", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
-        ("D202", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "SERVIZI", "S2", "G5", "G5", "72200000-7", "72", "SETTORI ORDINARI", 10000, 10000, "2024-01-10", "2024-01-10", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
+        ("D202", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "SERVIZI", "S2", "G5", "G5", "72200000-7", "72", "SETTORI ORDINARI", 3000, 3000, "2024-01-10", "2024-01-10", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
         ("D203", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "SERVIZI", "S3", "G6", "G6", "72200000-7", "72", "SETTORI ORDINARI", 10000, 10000, "2024-01-20", "2024-01-20", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
-        ("D301", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "SERVIZI", "X1", "G7", "G7", "79100000-5", "79", "SETTORI ORDINARI", 4000, 4000, "2024-01-01", "2024-01-01", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
-        ("D302", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "SERVIZI", "X2", "G8", "G8", "79100000-5", "79", "SETTORI ORDINARI", 4000, 4000, "2024-01-05", "2024-01-05", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
+        ("D301", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "SERVIZI", "X1", "G7", "G7", "79100000-5", "79", "SETTORI ORDINARI", 3000, 3000, "2024-01-01", "2024-01-01", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
+        ("D302", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "SERVIZI", "X2", "G8", "G8", "79100000-5", "79", "SETTORI ORDINARI", 10000, 10000, "2024-01-05", "2024-01-05", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
+        ("D303", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "SERVIZI", "X3", "G8B", "G8B", "79100000-5", "79", "SETTORI ORDINARI", 3000, 3000, "2024-01-09", "2024-01-09", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
         ("D401", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "SERVIZI", "P1", "G9", "G9", "99999999", "99", "SETTORI ORDINARI", 12000, 12000, "2024-01-01", "2024-01-01", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
         ("D402", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "SERVIZI", "P2", "G10", "G10", "99999999", "99", "SETTORI ORDINARI", 12000, 12000, "2024-01-10", "2024-01-10", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
-        ("D501", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "FORNITURE", "F1", "G11", "G11", "30200000-1", "30", "SETTORI ORDINARI", 80000, 80000, "2024-01-15", "2024-01-15", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
-        ("C301", "2024_01", "COMPETITIVE", "PROCEDURA APERTA", "SERVIZI", "LOT 1", "GARA MULTI", "GC1", "72200000-7", "72", "SETTORI ORDINARI", 500000, 100000, "2024-01-01", "2024-01-13", 12, "02222222222", "COMUNE BETA", "0", "NON APPLICABILE", False),
+        ("D501", "2024_01", "DIRECT_STANDALONE", "AFFIDAMENTO DIRETTO", "FORNITURE", "F1", "G11", "G11", "30200000-1", "30", "SETTORI ORDINARI", 200000, 200000, "2024-01-15", "2024-01-15", 0, "01111111111", "COMUNE ALFA", "0", "NON APPLICABILE", False),
+        # Multi-lot C3 procedure GC1 (buyer 02222222222) with mixed lot windows (12d, 18d, 18d)
+        ("C301A", "2024_01", "COMPETITIVE", "PROCEDURA APERTA", "SERVIZI", "LOT 1", "GARA MULTI", "GC1", "72200000-7", "72", "SETTORI ORDINARI", 500000, 100000, "2024-01-01", "2024-01-13", 12, "02222222222", "COMUNE BETA", "0", "NON APPLICABILE", False),
+        ("C301B", "2024_01", "COMPETITIVE", "PROCEDURA APERTA", "SERVIZI", "LOT 2", "GARA MULTI", "GC1", "72200000-7", "72", "SETTORI ORDINARI", 500000, 150000, "2024-01-01", "2024-01-19", 18, "02222222222", "COMUNE BETA", "0", "NON APPLICABILE", False),
+        ("C301C", "2024_01", "COMPETITIVE", "PROCEDURA APERTA", "SERVIZI", "LOT 3", "GARA MULTI", "GC1", "72200000-7", "72", "SETTORI ORDINARI", 500000, 120000, "2024-01-01", "2024-01-19", 18, "02222222222", "COMUNE BETA", "0", "NON APPLICABILE", False),
+        # Same numero_gara='GC1' reused by a DIFFERENT buyer -> must stay independent!
+        ("C3OTHER", "2024_01", "COMPETITIVE", "PROCEDURA APERTA", "SERVIZI", "ALTRO", "GARA ALTRO", "GC1", "72200000-7", "72", "SETTORI ORDINARI", 300000, 300000, "2024-01-01", "2024-02-10", 40, "03333333333", "COMUNE GAMMA", "0", "NON APPLICABILE", False),
         ("C302", "2024_01", "COMPETITIVE", "PROCEDURA APERTA", "SERVIZI", "LOT 2", "GARA 2", "GC2", "72200000-7", "72", "SETTORI ORDINARI", 300000, 300000, "2024-01-01", "2024-01-21", 20, "02222222222", "COMUNE BETA", "0", "NON APPLICABILE", False),
         ("C303", "2024_01", "COMPETITIVE", "PROCEDURA APERTA", "SERVIZI", "LOT 3", "GARA 3", "GC3", "72200000-7", "72", "SETTORI ORDINARI", 300000, 300000, "2024-01-01", "2024-01-28", 27, "02222222222", "COMUNE BETA", "0", "NON APPLICABILE", False),
-        # Two sub-EU short tenders so procedure p10 sits around 18-20d (matching 2024 Lombardia) and 27d is WEAK-only
         ("C3S1", "2024_01", "COMPETITIVE", "PROCEDURA APERTA", "SERVIZI", "SUB 1", "GS 1", "GS1", "72200000-7", "72", "SETTORI ORDINARI", 150000, 150000, "2024-01-01", "2024-01-19", 18, "02222222222", "COMUNE BETA", "0", "NON APPLICABILE", False),
         ("C3S2", "2024_01", "COMPETITIVE", "PROCEDURA APERTA", "SERVIZI", "SUB 2", "GS 2", "GS2", "72200000-7", "72", "SETTORI ORDINARI", 150000, 150000, "2024-01-01", "2024-01-19", 18, "02222222222", "COMUNE BETA", "0", "NON APPLICABILE", False),
     ]
@@ -122,6 +119,7 @@ def _create_synthetic_rule_db(db_path: Path) -> None:
         ("D203", "A7", "90000000001", "CORP_11D", False, "FORNITORE A S.R.L.", "MONO", "IMPRESA"),
         ("D301", "A8", "90000000001", "CORP_11D", False, "FORNITORE A S.R.L.", "MONO", "IMPRESA"),
         ("D302", "A9", "90000000001", "CORP_11D", False, "FORNITORE A S.R.L.", "MONO", "IMPRESA"),
+        ("D303", "A9B", "90000000001", "CORP_11D", False, "FORNITORE A S.R.L.", "MONO", "IMPRESA"),
         ("D401", "A10", "90000000003", "CORP_11D", False, "FORNITORE C S.R.L.", "MONO", "IMPRESA"),
         ("D402", "A11", "90000000003", "CORP_11D", False, "FORNITORE C S.R.L.", "MONO", "IMPRESA"),
         ("D501", "A12", "90000000004", "CORP_11D", False, "FORNITORE D S.R.L.", "MONO", "IMPRESA"),
@@ -130,49 +128,84 @@ def _create_synthetic_rule_db(db_path: Path) -> None:
     con.close()
 
 
-def test_synthetic_d2_consecutive_and_c3_procedure_value_tiers(tmp_path: Path) -> None:
+def test_synthetic_d2_sequence_not_evaluable_and_c3_procedure_scoring(tmp_path: Path) -> None:
     db_path = tmp_path / "synth.duckdb"
     out_json = tmp_path / "summary.json"
     _create_synthetic_rule_db(db_path)
 
     s = evaluate_rules(db_path, out_json)
 
-    # D2-A consecutive (3-digit CPV): ONLY D102 fires (D104 is 452 so didn't break 451; D203 had B between A->B->A; D302 <5k)
-    assert s["D2_rotation"]["D2A_verified_cpv"]["flagged_cigs"] == 1
-    assert s["D2_rotation"]["D2A_verified_cpv"]["repeat_attr_cigs"] == 4  # D101, D102, D201, D203
-    assert s["D2_rotation"]["D2A_verified_cpv"]["sensitivity_2digit_consecutive_cigs"] == 0  # D104 broke 2-digit 45!
-    assert s["D2_rotation"]["D2B_cpv_unavailable"]["flagged_cigs"] == 1  # D402 only
+    # D2-A consecutive (all awards ordered, >=5k on current award only):
+    # - D102 flagged (451: D101 -> D102; D104 is 452)
+    # - D203 NOT flagged (722: A -> B(<5k) -> A; sub-5k B intervened!)
+    # - D302 FLAGGED (791: A(<5k) -> A(10k); small award is predecessor!)
+    # - D303 EXEMPT_LT_5K (791: A(10k) -> A(3k))
+    d2a = s["D2_rotation"]["D2A_verified_cpv"]
+    assert d2a["flagged_cigs"] == 2  # D102, D302
+    assert d2a["denominator_evaluable_cigs"] == 3  # D102, D203, D302
+    assert d2a["not_evaluable_cigs"] == 4  # D101, D104, D201, D501
+    assert s["D2_rotation"]["D2B_cpv_unavailable"]["flagged_cigs"] == 1  # D402
 
-    # C3: C301 above EU via importo_complessivo_gara (€500k > €221k despite €100k lot) -> STRONG (<15d)
+    # C3 scored ONCE per (buyer_key, numero_gara):
+    # - GC1 (3 lots, windows 12d/18d/18d) counts as 1 STRONG procedure (shortest=12d)
+    # - C3OTHER (different buyer reusing GC1, 40d) does NOT collide
     c3 = s["C3_short_window_open_restricted"]
-    assert c3["tier_strong_lt15"] == 1
-    assert c3["tier_moderate_15_24"] == 1
-    assert c3["tier_weak_25_29"] == 1
-    assert c3["below_30d_reference_total"] == 3
+    assert c3["tier_strong_lt15_procedures"] == 1
+    assert c3["tier_moderate_15_24_procedures"] == 1
+    assert c3["tier_weak_25_29_procedures"] == 1
+    assert c3["below_30d_reference_procedures"] == 3
+    assert c3["procedures_with_mixed_lot_windows"] == 1
 
     con = duckdb.connect(str(db_path), read_only=True)
-    # Non-consecutive repeat D203 has repeat attribute TRUE, D2_REPEAT_SUPPLIER_ATTR, and 0 primary signals
-    d203 = con.execute(
-        "SELECT has_repeat_supplier_attr, total_triage_signals, secondary_flag_count FROM gold_triage_queue WHERE cig = 'D203'"
-    ).fetchone()
-    assert d203 == (True, 0, 0)
-
-    # Consecutive D102 has D2A primary signal
-    d102 = con.execute(
-        "SELECT has_repeat_supplier_attr, pair_buyer_flag_count, total_triage_signals FROM gold_triage_queue WHERE cig = 'D102'"
-    ).fetchone()
-    assert d102 == (True, 1, 1)
-
-    # C3 tiers in queue: C301 STRONG (primary=1), C302 MODERATE (primary=1), C303 WEAK (primary=0, secondary=1)
-    tiers = dict(
+    # Check D2 statuses explicitly
+    statuses = dict(
         con.execute(
-            "SELECT cig, (c3_below_30d_tier, total_triage_signals, secondary_flag_count) "
-            "FROM gold_triage_queue WHERE cig IN ('C301', 'C302', 'C303')"
+            "SELECT cig, d2_rotation_status FROM gold_triage_queue "
+            "WHERE cig IN ('D101', 'D102', 'D202', 'D203', 'D301', 'D302', 'D303')"
         ).fetchall()
     )
-    assert tiers["C301"] == ("STRONG", 1, 0)
-    assert tiers["C302"] == ("MODERATE", 1, 0)
-    assert tiers["C303"] == ("WEAK", 0, 1)
+    assert statuses == {
+        "D101": "NOT_EVALUABLE",
+        "D102": "CONSECUTIVE_FLAGGED",
+        "D202": "EXEMPT_LT_5K",
+        "D203": "ROTATED_DIFFERENT_SUPPLIER",
+        "D301": "EXEMPT_LT_5K",
+        "D302": "CONSECUTIVE_FLAGGED",
+        "D303": "EXEMPT_LT_5K",
+    }
+
+    # Multi-lot C3 procedure puts ONLY 1 STRONG item (C301A) in queue; siblings get 0 signals + lot ref
+    c3_q = dict(
+        con.execute(
+            "SELECT cig, (c3_below_30d_tier, total_triage_signals, secondary_flag_count) "
+            "FROM gold_triage_queue WHERE cig IN ('C301A', 'C301B', 'C301C', 'C3OTHER', 'C302', 'C303')"
+        ).fetchall()
+    )
+    assert c3_q["C301A"] == ("STRONG", 1, 0)
+    assert c3_q["C301B"] == ("NONE", 0, 0)
+    assert c3_q["C301C"] == ("NONE", 0, 0)
+    assert c3_q["C3OTHER"] == ("NONE", 0, 0)
+    assert c3_q["C302"] == ("MODERATE", 1, 0)
+    assert c3_q["C303"] == ("WEAK", 0, 1)
+
+    ev_raw = con.execute(
+        "SELECT evidence_json FROM gold_flag_events "
+        "WHERE cig = 'C301A' AND rule_id = 'C3_SHORT_WINDOW_OPEN_RESTRICTED'"
+    ).fetchone()[0]
+    ev = json.loads(ev_raw)
+    assert ev["lot_count"] == 3
+    assert ev["lot_cigs"] == ["C301A", "C301B", "C301C"]
+    assert ev["window_days_min"] == 12
+    assert ev["window_days_max"] == 18
+    assert ev["has_mixed_lot_windows"] is True
+
+    # Sibling lot carries C3_PROCEDURE_LOT_REF attribute pointing to C301A
+    sib_ev = con.execute(
+        "SELECT ui_role, evidence_json FROM gold_flag_events "
+        "WHERE cig = 'C301B' AND rule_id = 'C3_PROCEDURE_LOT_REF'"
+    ).fetchone()
+    assert sib_ev[0] == "ATTRIBUTE"
+    assert json.loads(sib_ev[1])["representative_cig"] == "C301A"
 
     # Wording check: NEVER use the word "breach" in any flag event or summary
     assert "breach" not in out_json.read_text(encoding="utf-8").lower()
@@ -188,7 +221,6 @@ def test_synthetic_d2_consecutive_and_c3_procedure_value_tiers(tmp_path: Path) -
 def test_march_2024_rule_regression_exact_parity() -> None:
     s = json.loads(MARCH_SUMMARY.read_text(encoding="utf-8"))
 
-    # Exact March 2024 Lombardia regression parity
     assert s["totals"]["tenders"] == 4647
     assert s["totals"]["awarded_cigs"] == 4223
 
@@ -198,11 +230,12 @@ def test_march_2024_rule_regression_exact_parity() -> None:
     assert s["D1_threshold_bunching"]["buyers_flagged"] == 10
     assert s["D1_threshold_bunching"]["cigs_in_flagged_buyers"] == 21
 
-    # D2 Art. 49 consecutive rotation (3-digit CPV group for D2-A, object for D2-B)
-    assert s["D2_rotation"]["D2A_verified_cpv"]["flagged_pairs"] == 11
-    assert s["D2_rotation"]["D2A_verified_cpv"]["flagged_cigs"] == 11
-    assert s["D2_rotation"]["D2A_verified_cpv"]["repeat_attr_cigs"] == 30
-    assert s["D2_rotation"]["D2B_cpv_unavailable"]["flagged_cigs"] == 117
+    # D2 Art. 49 consecutive rotation (all-awards sequence, >=5k current only, evaluable denominator)
+    d2a = s["D2_rotation"]["D2A_verified_cpv"]
+    assert d2a["flagged_cigs"] == 11
+    assert d2a["denominator_evaluable_cigs"] == 100
+    assert d2a["not_evaluable_cigs"] == 337
+    assert s["D2_rotation"]["D2B_cpv_unavailable"]["flagged_cigs"] == 118
 
     # D3 concentration
     assert s["D3_concentration"]["flagged_buyers"] == 34
@@ -222,21 +255,18 @@ def test_march_2024_rule_regression_exact_parity() -> None:
     assert s["C2_all_but_one_excluded_hidden_ui"]["all_but_one_flagged"] == 0
     assert s["C2_all_but_one_excluded_hidden_ui"]["show_in_ui"] is False
 
-    # C3 Open/Restricted short windows (procedure total value + below-30-day reference tiers)
+    # C3 Open/Restricted short windows (procedure-level)
     c3 = s["C3_short_window_open_restricted"]
-    assert c3["above_eu_all"] == 225
-    assert c3["below_30d_reference_total"] == 22
-    assert c3["tier_strong_lt15"] == 2
-    assert c3["tier_moderate_15_24"] == 11
-    assert c3["tier_weak_25_29"] == 9
-    assert c3["decile_le_p10"] == 25
+    assert c3["positive_above_eu_procedures"] == 119
+    assert c3["below_30d_reference_procedures"] == 17
+    assert c3["tier_strong_lt15_procedures"] == 2
+    assert c3["tier_moderate_15_24_procedures"] == 7
+    assert c3["tier_weak_25_29_procedures"] == 8
+    assert c3["decile_le_p10_procedures"] == 15
 
     # E1 variants
     assert s["E1_post_award_variants"]["variant_cigs"] == 27
 
-    # Featured demo cases verified in triage queue:
-    # 1) B0ACFF0E40: 13d open window (STRONG) + corroborated single offer co-occurrence (2 signals)
-    # 2) B0D35C06FD: SOURCE_CONFLICT_FALSE_SINGLE_BID dismissal case (not flagged as single offer)
     con = duckdb.connect(str(MARCH_DB), read_only=True)
     b0ac = con.execute(
         "SELECT has_single_offer_attr, c1_provenance_badge, c3_below_30d_tier, cig_flag_count, "
@@ -264,18 +294,30 @@ def test_full_year_2024_rules_and_dry_run_seed(tmp_path: Path) -> None:
     assert s["totals"]["awarded_cigs"] == 72612
     assert s["C2_all_but_one_excluded_hidden_ui"]["show_in_ui"] is False
 
-    # Verify consecutive D2 and procedure-value C3 full-year invariants
-    assert s["D2_rotation"]["D2A_verified_cpv"]["flagged_cigs"] == 1937
-    assert s["D2_rotation"]["D2B_cpv_unavailable"]["flagged_cigs"] == 1092
-    assert s["C3_short_window_open_restricted"]["above_eu_all"] == 2219
-    assert s["C3_short_window_open_restricted"]["below_30d_reference_total"] == 384
-    assert s["C3_short_window_open_restricted"]["tier_strong_lt15"] == 66
-    assert s["C3_short_window_open_restricted"]["tier_moderate_15_24"] == 167
-    assert s["C3_short_window_open_restricted"]["tier_weak_25_29"] == 151
+    # D2 consecutive over all-awards sequence (>=5k current only) + evaluable denominators
+    d2a = s["D2_rotation"]["D2A_verified_cpv"]
+    d2b = s["D2_rotation"]["D2B_cpv_unavailable"]
+    assert d2a["flagged_cigs"] == 1960
+    assert d2a["denominator_evaluable_cigs"] == 14908
+    assert d2a["not_evaluable_cigs"] == 19385
+    assert d2b["flagged_cigs"] == 1106
+    assert d2b["denominator_evaluable_cigs"] == 13887
+    assert d2b["not_evaluable_cigs"] == 3430
 
-    # Ensure C2 never appears with show_in_ui = TRUE, isolated C1 never triggers total_triage_signals > 0,
-    # and no flag event uses the word "breach"
+    # C3 procedure-level scoring keyed on (buyer_key, numero_gara)
+    c3 = s["C3_short_window_open_restricted"]
+    assert c3["positive_above_eu_procedures"] == 1230
+    assert c3["procedures_with_mixed_lot_windows"] == 4
+    assert c3["below_30d_reference_procedures"] == 252
+    assert c3["tier_strong_lt15_procedures"] == 31
+    assert c3["tier_moderate_15_24_procedures"] == 103
+    assert c3["tier_weak_25_29_procedures"] == 118
+
     con = duckdb.connect(str(FULL_DB), read_only=True)
+    # Only 31 STRONG procedure lead CIGs in the queue (not 66+ lots)
+    assert con.execute(
+        "SELECT COUNT(*) FROM gold_triage_queue WHERE c3_below_30d_tier = 'STRONG'"
+    ).fetchone()[0] == 31
     assert con.execute(
         "SELECT COUNT(*) FROM gold_flag_events WHERE rule_id = 'C2_ALL_BUT_ONE_EXCLUDED' AND show_in_ui = TRUE"
     ).fetchone()[0] == 0
@@ -289,7 +331,6 @@ def test_full_year_2024_rules_and_dry_run_seed(tmp_path: Path) -> None:
     ).fetchone()[0] == 0
     con.close()
 
-    # Dry-run Postgres seed export passes pre-seed PII gate cleanly
     seed_dir = tmp_path / "pg_seed"
     counts = export_seed_bundle(
         silver_db=FULL_DB,

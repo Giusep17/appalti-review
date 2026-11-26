@@ -27,6 +27,7 @@ export async function GET(
         mode: auth.mode,
         scopeType: auth.scopeType,
         canWrite: auth.canWrite,
+        canReadReviews: auth.canReadReviews,
       },
     });
   } catch (err) {

@@ -37,8 +37,8 @@ SEED_TABLE_SPECS: tuple[tuple[str, str], ...] = (
             winner_count, primary_supplier_key, primary_supplier_name,
             has_natural_person_winner, is_pnrr_pnc, cup_count,
             has_single_offer_attr, c1_provenance_badge, c1_structural_tag,
-            has_false_single_bid_conflict, is_near_cap_attr, has_repeat_supplier_attr,
-            c3_below_30d_tier, variant_count,
+            has_false_single_bid_conflict, is_near_cap_attr, d2_rotation_status,
+            has_repeat_supplier_attr, c3_below_30d_tier, variant_count,
             cig_flag_count, pair_buyer_flag_count, secondary_flag_count,
             c1_cooccurrence_count, total_triage_signals,
             to_json(ui_rule_ids)::VARCHAR AS ui_rule_ids_json
@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS triage_tenders (
     c1_structural_tag TEXT NOT NULL,
     has_false_single_bid_conflict BOOLEAN NOT NULL,
     is_near_cap_attr BOOLEAN NOT NULL,
+    d2_rotation_status TEXT NOT NULL,
     has_repeat_supplier_attr BOOLEAN NOT NULL,
     c3_below_30d_tier TEXT NOT NULL,
     variant_count INTEGER NOT NULL,

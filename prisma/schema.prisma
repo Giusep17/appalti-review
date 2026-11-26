@@ -56,6 +56,7 @@ model TriageTender {
   c1StructuralTag            String    @map("c1_structural_tag")
   hasFalseSingleBidConflict  Boolean   @map("has_false_single_bid_conflict")
   isNearCapAttr              Boolean   @map("is_near_cap_attr")
+  d2RotationStatus           String    @map("d2_rotation_status")
   hasRepeatSupplierAttr      Boolean   @map("has_repeat_supplier_attr")
   c3Below30dTier             String    @map("c3_below_30d_tier")
   variantCount               Int       @map("variant_count")

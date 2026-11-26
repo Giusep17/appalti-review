@@ -21,6 +21,18 @@ export async function GET(request: Request) {
   try {
     const auth = resolveAuthFromRequest(request);
     const query = QueueQuerySchema.parse(searchParamsToObject(request.url));
+
+    if (!auth.canReadReviews && query.reviewStatus !== "ALL") {
+      return NextResponse.json(
+        {
+          error: "REVIEW_SCOPE_REQUIRED",
+          message:
+            "Public read-only view does not expose review dispositions. Start a sandbox session or authenticate with the reviewer passcode to filter by reviewStatus.",
+        },
+        { status: 401 },
+      );
+    }
+
     const repo = getRepository();
     const { items, total } = await repo.queryQueue(query, auth.scopeKey);
 
@@ -34,6 +46,7 @@ export async function GET(request: Request) {
         mode: auth.mode,
         scopeType: auth.scopeType,
         canWrite: auth.canWrite,
+        canReadReviews: auth.canReadReviews,
       },
       provenance: {
         licence: ANAC_LICENCE,

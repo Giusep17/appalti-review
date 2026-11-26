@@ -23,9 +23,21 @@ export async function GET(request: Request) {
   try {
     const auth = resolveAuthFromRequest(request);
     const query = QueueQuerySchema.parse(searchParamsToObject(request.url));
+
+    if (!auth.canReadReviews && query.reviewStatus !== "ALL") {
+      return NextResponse.json(
+        {
+          error: "REVIEW_SCOPE_REQUIRED",
+          message:
+            "Public read-only exports do not include review dispositions. Start a sandbox session or authenticate with the reviewer passcode first.",
+        },
+        { status: 401 },
+      );
+    }
+
     const repo = getRepository();
     const rows = await repo.exportQueueRows(query, auth.scopeKey, MAX_EXPORT_ROWS);
-    const csv = buildTriageCsv(rows);
+    const csv = buildTriageCsv(rows, { includeReviews: auth.canReadReviews });
 
     return new NextResponse(csv, {
       status: 200,
