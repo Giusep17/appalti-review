@@ -1,4 +1,4 @@
-.PHONY: help setup lint test ingest-march ingest-2024 verify-m1
+.PHONY: help setup init-salt lint test ingest-march ingest-2024 verify-m1
 
 PYTHON ?= .venv/bin/python
 PYTEST ?= .venv/bin/pytest
@@ -9,6 +9,7 @@ OUT_DIR ?= data
 help:
 	@echo "Targets:"
 	@echo "  setup         Create .venv and install offline pipeline dependencies"
+	@echo "  init-salt     Generate persistent gitignored .local/hmac_salt (never commit)"
 	@echo "  ingest-march  Build March 2024 (N=1 regression fixture) silver snapshot"
 	@echo "  ingest-2024   Build full-year 2024 (N=12) silver snapshot"
 	@echo "  test          Run pytest suite (unit + integration if built snapshots exist)"
@@ -19,6 +20,10 @@ setup:
 	python3 -m venv .venv
 	.venv/bin/pip install --upgrade pip
 	.venv/bin/pip install -e ".[dev]"
+
+init-salt:
+	mkdir -p .local
+	test -f .local/hmac_salt || (openssl rand -hex 32 > .local/hmac_salt && chmod 600 .local/hmac_salt)
 
 ingest-march:
 	$(PYTHON) -m pipeline.build_snapshot \

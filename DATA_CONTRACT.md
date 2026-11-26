@@ -143,12 +143,18 @@ The October (`20261001`) and November (`20261101`) `partecipanti` deltas and `pa
 
 ---
 
-## 7. PII Masking Policy (Sole Traders / Natural Persons)
+## 7. PII Masking Policy (Sole Traders, Professionals & Free Text)
 
-Italian 16-character alphanumeric tax codes (`^[A-Z0-9]{16}$`) identify **natural persons** (*ditte individuali* / sole traders). March 2024 Lombardia prevalence: buyers `0 / 4,647`; winners `291 / 4,428` (`6.6%`); participants `331 / 6,603` (`5.0%`); subcontractors `2 / 44` (`4.5%`).
+Natural persons appear in ANAC data not only under 16-character Codici Fiscali, but also under 11-digit VAT numbers (`tipo_soggetto = 'DITTA INDIVIDUALE'`, title-prefixed names, bare personal names), embedded inside malformed `OTHER`-class tax codes or `numero_gara`, and inside free-text tender descriptions (`oggetto_lotto`, `oggetto_gara`).
 
-**Mandatory Silver-Layer Masking Rules (applied before writing DuckDB silver tables, Postgres seeds, API payloads, exports, or committed fixtures):**
-1. Any tax code matching `^[A-Z0-9]{16}$` is replaced with `PERSON_<HMAC-SHA256(salt, cf)[:10]>`, where `salt` is a local build-scoped secret held outside the database and git repo (`.env` / environment variable, never committed). This preserves exact within-snapshot entity joins without storing the real personal tax code.
-2. Whenever `is_natural_person = true`, `denominazione` is replaced with **`[SOLE TRADER — REDACTED]`**.
-3. Raw ANAC CSVs remain strictly in `~/Downloads/anac_test/` (outside the repo). Automated `pytest` checks verify **zero** 16-char Italian CF regex matches across built silver tables, exported Postgres seed files, and committed test fixtures.
-4. **Public-repo firm-naming policy:** Committed documentation (`DATA_CONTRACT.md`, `RED_FLAGS.md`, `PLAN.md`, `README.md`) cites **CIGs and neutral descriptions only** — never named private firms next to red flags. Internal named examples are kept strictly in gitignored `.local/named_examples.md`.
+**Mandatory Silver-Layer Masking Rules (applied in-memory before writing DuckDB silver tables, Postgres seeds, API payloads, exports, or committed fixtures):**
+1. **Natural-person entity classification (`is_natural_person = true`):** Triggered if **any** of the following holds, and **propagated by normalized tax code across every entity table** (`tenders`, `winners`, `participants`, `subcontracts`, `join_orphans`):
+   - Exact 16-char CF (`^[A-Z0-9]{16}$`) **or** unanchored personal CF (including omocodia letters `[0-9LMNPQRSTUV]`) embedded anywhere in the tax code or name.
+   - `tipo_soggetto = 'DITTA INDIVIDUALE'`.
+   - Professional title prefix or mid-name title (`ING`, `ARCH`, `AVV`, `DOTT`, `DOTT.SSA`, `DR`, `DR.SSA`, `GEOM`, `GEOL`, `PER. IND.`, `RAG`, `PROF`, `AGR`).
+   - Bare 2–3 word pure-alphabetic 11-digit entity (or individual `STUDIO <name>`) lacking any corporate/institutional legal-form token (spot-check on 30 bare 2–3 word 11-digit winners showed `13/16` (`81%`) of pure-alpha names were real sole traders; over-masking is preferred over PII leaks and preserves joins via deterministic pseudonyms).
+2. **Stable pseudonymization & redaction:** Every natural-person entity key is replaced with `PERSON_<HMAC-SHA256(salt, cf_norm)[:10]>` and its name with **`[SOLE TRADER — REDACTED]`**.
+3. **Persistent salt requirement:** Non-test builds **require** a persistent salt from `APPALTI_HMAC_SALT` or gitignored `.local/hmac_salt` (failing loudly if absent) so `PERSON_` keys stay stable across rebuilds. Ephemeral salts are permitted in unit tests only. The salt is **never** committed or shipped to Vercel; only already-masked data is seeded into Neon Postgres.
+4. **Free-text scrubbing:** Embedded personal CFs and professional title+name mentions in `oggetto_lotto`, `oggetto_gara`, `motivo_variante`, and `motivo_variante_raw` are replaced with `[CF — REDACTED]` / `[PROFESSIONISTA — REDACTED]` (and embedded CFs in `numero_gara` with `PERSON_<hmac[:10]>` to preserve `COUNT(DISTINCT numero_gara)`). Raw text never leaves the in-memory bronze connection.
+5. **Automated leak tests:** `pytest` scans every `VARCHAR` column of every silver table and manifest for unanchored personal CFs, zero unmasked `DITTA INDIVIDUALE` rows, zero unmasked title-prefixed entity names, zero remaining free-text title+name mentions, and non-ephemeral salt provenance.
+6. **Public-repo firm-naming policy:** Committed documentation (`DATA_CONTRACT.md`, `RED_FLAGS.md`, `PLAN.md`, `README.md`) cites **CIGs and neutral descriptions only** — never named private firms next to red flags. Internal named examples remain strictly in gitignored `.local/named_examples.md`.

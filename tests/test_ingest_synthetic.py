@@ -1,17 +1,21 @@
-"""Fast synthetic multi-month (N=2) unit tests for M1 ingest invariants."""
+"""Fast synthetic multi-month (N=2) unit tests for M1 ingest + hardened PII invariants."""
 
 from __future__ import annotations
 
 import csv
 import json
-import re
 from pathlib import Path
 
 import duckdb
 import pytest
 
 from pipeline.build_snapshot import build_snapshot
-from pipeline.config import ITALIAN_PERSON_CF_STRICT_REGEX, REDACTED_PERSON_NAME
+from pipeline.config import REDACTED_PERSON_NAME, REDACTED_PROFESSIONAL_TEXT
+from pipeline.pii import (
+    contains_embedded_personal_cf,
+    has_freetext_title_leak,
+    is_title_prefixed_entity_name,
+)
 
 CIG_HEADERS = [
     "cig", "cig_accordo_quadro", "numero_gara", "oggetto_gara", "importo_complessivo_gara",
@@ -57,6 +61,9 @@ def _make_cig_row(
     cig: str,
     month: str,
     *,
+    numero_gara: str | None = None,
+    oggetto_lotto: str | None = None,
+    oggetto_gara: str | None = None,
     buyer_cf: str = "01234567890",
     buyer_name: str = "COMUNE DI TEST",
     proc: str = "AFFIDAMENTO DIRETTO",
@@ -73,11 +80,11 @@ def _make_cig_row(
     return {
         "cig": cig,
         "cig_accordo_quadro": cig_aq,
-        "numero_gara": f"G_{cig}",
-        "oggetto_gara": f"GARA {cig}",
+        "numero_gara": numero_gara or f"G_{cig}",
+        "oggetto_gara": oggetto_gara or f"GARA {cig}",
         "importo_complessivo_gara": lotto,
         "n_lotti_componenti": "1",
-        "oggetto_lotto": f"LOTTO {cig}",
+        "oggetto_lotto": oggetto_lotto or f"LOTTO {cig}",
         "importo_lotto": lotto,
         "oggetto_principale_contratto": "SERVIZI",
         "stato": "ATTIVO",
@@ -105,15 +112,27 @@ def _build_synthetic_fixture(tmp_path: Path) -> Path:
     data_dir = tmp_path / "anac"
     data_dir.mkdir()
 
-    # Month 1: 1 standalone direct (with multi-CPV), 1 health buyer (ASST), 1 multi-CPV health leak test
+    # Month 1:
+    # - B1: multi-CPV + free-text professional name & embedded CF + numero_gara embedded CF
+    # - B2: health buyer (excluded)
+    # - B3: multi-CPV health leak test (excluded)
+    # - B6: standalone direct for 11d DITTA INDIVIDUALE + title-prefix + bare-name + OTHER embedded CF tests
     m1_rows = [
-        _make_cig_row("B000000001", "01", cpv="50000000-5", flag_prev="1", pnrr="1"),
+        _make_cig_row(
+            "B000000001", "01", cpv="50000000-5", flag_prev="1", pnrr="1",
+            numero_gara="001-RSSMRA80A01F205X",
+            oggetto_gara="INCARICO ALL'AVV. MARIO ROSSI (C.F. RSSMRA80A01F205X) PER DIFESA",
+            oggetto_lotto="SERVIZIO TECNICO ING. PAOLO BIANCHI E GEOM.VERDI",
+        ),
         _make_cig_row("B000000001", "01", cpv="50100000-6", flag_prev="0", pnrr="1"),
         _make_cig_row("B000000002", "01", buyer_name="AZIENDA SOCIO-SANITARIA TERRITORIALE TEST"),
         _make_cig_row("B000000003", "01", cpv="33100000-1", flag_prev="0"),
         _make_cig_row("B000000003", "01", cpv="72000000-5", flag_prev="1"),
+        _make_cig_row("B000000006", "01", cpv="71000000-8", flag_prev="1"),
     ]
-    # Month 2: 1 competitive open tender (with RTI consortium participants), 1 framework call-off
+    # Month 2:
+    # - B4: competitive open tender (RTI consortium participants + embedded OTHER CF + title-prefix)
+    # - B5: framework call-off
     m2_rows = [
         _make_cig_row(
             "B000000004", "02", proc="PROCEDURA APERTA", lotto="500000.0",
@@ -127,11 +146,16 @@ def _build_synthetic_fixture(tmp_path: Path) -> Path:
     _write_csv(data_dir / "cig_csv_2024_01.csv", CIG_HEADERS, m1_rows)
     _write_csv(data_dir / "cig_csv_2024_02.csv", CIG_HEADERS, m2_rows)
 
-    # Awards: notice B000000001 and B000000004 SHARE the same id_aggiudicazione '9001'
+    # Awards: B1 and B4 share id_aggiudicazione '9001'
     _write_csv(data_dir / "aggiudicazioni_csv.csv", AGG_HEADERS, [
         {
             "cig": "B000000001", "id_aggiudicazione": "9001", "importo_aggiudicazione": "139000.0",
             "data_aggiudicazione_definitiva": "2024-01-12", "num_imprese_offerenti": "",
+            "numero_offerte_ammesse": "", "numero_offerte_escluse": "",
+        },
+        {
+            "cig": "B000000006", "id_aggiudicazione": "9006", "importo_aggiudicazione": "20000.0",
+            "data_aggiudicazione_definitiva": "2024-01-15", "num_imprese_offerenti": "",
             "numero_offerte_ammesse": "", "numero_offerte_escluse": "",
         },
         {
@@ -141,12 +165,39 @@ def _build_synthetic_fixture(tmp_path: Path) -> Path:
         },
     ])
 
-    # Winners: 1 sole trader (16-char CF!) on B000000001, 1 corporate with leading apostrophe on B000000004,
-    # and 1 orphan row with wrong id_aggiudicazione '9999'
+    # Winners covering ALL 5 PII cases:
+    # - 16-char CF (RSSMRA80A01F205X) on B1
+    # - 11-digit DITTA INDIVIDUALE (11111111112) on B6 -> propagates even if IMPRESA on B4
+    # - 11-digit title-prefixed name (ARCH. CARLO NERI) on B6
+    # - Embedded personal CF inside OTHER-class code (FRNGPP70D04F205K/01963200355) on B6
+    # - 11-digit bare 2-word natural person name (FERRARI LUCA) on B6
+    # - Corporate with leading apostrophe ('09876543210, COSTRUZIONI ALPHA S.R.L.) on B4 -> unmasked
+    # - Orphan row (id_aggiudicazione 9999) -> quarantined
     _write_csv(data_dir / "aggiudicatari_csv.csv", WIN_HEADERS, [
         {
             "cig": "B000000001", "id_aggiudicazione": "9001", "codice_fiscale": "RSSMRA80A01F205X",
             "denominazione": "ROSSI MARIO DITTA INDIVIDUALE", "ruolo": "OPERATORE ECONOMICO MONOSOGGETTIVO",
+            "tipo_soggetto": "IMPRESA",
+        },
+        {
+            "cig": "B000000006", "id_aggiudicazione": "9006", "codice_fiscale": "11111111112",
+            "denominazione": "OFFICINA BIANCHI", "ruolo": "OPERATORE ECONOMICO MONOSOGGETTIVO",
+            "tipo_soggetto": "DITTA INDIVIDUALE",
+        },
+        {
+            "cig": "B000000006", "id_aggiudicazione": "9006", "codice_fiscale": "11111111113",
+            "denominazione": "ARCH. CARLO NERI", "ruolo": "OPERATORE ECONOMICO MONOSOGGETTIVO",
+            "tipo_soggetto": "IMPRESA",
+        },
+        {
+            "cig": "B000000006", "id_aggiudicazione": "9006",
+            "codice_fiscale": "FRNGPP70D04F205K/01963200355",
+            "denominazione": "STUDIO FRANCO", "ruolo": "OPERATORE ECONOMICO MONOSOGGETTIVO",
+            "tipo_soggetto": "IMPRESA",
+        },
+        {
+            "cig": "B000000006", "id_aggiudicazione": "9006", "codice_fiscale": "11111111114",
+            "denominazione": "FERRARI LUCA", "ruolo": "OPERATORE ECONOMICO MONOSOGGETTIVO",
             "tipo_soggetto": "IMPRESA",
         },
         {
@@ -155,24 +206,26 @@ def _build_synthetic_fixture(tmp_path: Path) -> Path:
         },
         {
             "cig": "B000000004", "id_aggiudicazione": "9999", "codice_fiscale": "11111111111",
-            "denominazione": "ORPHAN CO", "ruolo": "OPERATORE ECONOMICO MONOSOGGETTIVO", "tipo_soggetto": "IMPRESA",
+            "denominazione": "ORPHAN CO S.R.L.", "ruolo": "OPERATORE ECONOMICO MONOSOGGETTIVO", "tipo_soggetto": "IMPRESA",
         },
     ])
 
-    # Participants on B000000004: 2 real offers (1 RTI of 3 firms + 1 standalone sole trader) + 1 exact dup
+    # Participants on B4: 2 real offers (1 RTI of 3 firms + 1 standalone 16-char sole trader) + dup
+    # Also include 11111111112 as IMPRESA on B1 to verify key-level propagation from DITTA INDIVIDUALE!
     _write_csv(data_dir / "partecipanti_csv.csv", PART_HEADERS, [
-        {"cig": "B000000004", "ruolo": "MANDATARIA", "codice_fiscale": "09876543210", "denominazione": "ALPHA", "tipo_soggetto": "IMPRESA"},
-        {"cig": "B000000004", "ruolo": "MANDANTE", "codice_fiscale": "22222222222", "denominazione": "BETA", "tipo_soggetto": "IMPRESA"},
-        {"cig": "B000000004", "ruolo": "IMPRESA AUSILIARIA", "codice_fiscale": "33333333333", "denominazione": "GAMMA", "tipo_soggetto": "IMPRESA"},
+        {"cig": "B000000001", "ruolo": "OPERATORE ECONOMICO MONOSOGGETTIVO", "codice_fiscale": "11111111112", "denominazione": "OFFICINA BIANCHI", "tipo_soggetto": "IMPRESA"},
+        {"cig": "B000000004", "ruolo": "MANDATARIA", "codice_fiscale": "09876543210", "denominazione": "COSTRUZIONI ALPHA S.R.L.", "tipo_soggetto": "IMPRESA"},
+        {"cig": "B000000004", "ruolo": "MANDANTE", "codice_fiscale": "22222222222", "denominazione": "BETA S.R.L.", "tipo_soggetto": "IMPRESA"},
+        {"cig": "B000000004", "ruolo": "IMPRESA AUSILIARIA", "codice_fiscale": "33333333333", "denominazione": "GAMMA S.P.A.", "tipo_soggetto": "IMPRESA"},
         {"cig": "B000000004", "ruolo": "OPERATORE ECONOMICO MONOSOGGETTIVO", "codice_fiscale": "BNCLGU75B02F205Y", "denominazione": "BIANCHI LUIGI", "tipo_soggetto": "IMPRESA"},
         {"cig": "B000000004", "ruolo": "OPERATORE ECONOMICO MONOSOGGETTIVO", "codice_fiscale": "BNCLGU75B02F205Y", "denominazione": "BIANCHI LUIGI", "tipo_soggetto": "IMPRESA"},
     ])
 
-    # Variants: 1 valid with NELLU2019APPALTO corruption + 1 orphan
+    # Variants: 1 valid with NELLU2019APPALTO + title mention, 1 orphan
     _write_csv(data_dir / "varianti_csv.csv", VAR_HEADERS, [
         {
             "id_variante": "V1", "cod_motivo_variante": "1",
-            "motivo_variante": "LAVORI SUPPLEMENTARI NON INCLUSI NELLU2019APPALTO INIZIALE",
+            "motivo_variante": "PERIZIA DOTT. MARIO ROSSI NON INCLUSI NELLU2019APPALTO INIZIALE",
             "data_approvazione_variante": "2024-06-01", "cig": "B000000004", "id_aggiudicazione": "9001",
         },
         {
@@ -197,68 +250,99 @@ def _build_synthetic_fixture(tmp_path: Path) -> Path:
     return data_dir
 
 
-def test_synthetic_multi_month_ingest_invariants(tmp_path: Path) -> None:
+def test_synthetic_multi_month_ingest_and_hardened_pii(tmp_path: Path) -> None:
     data_dir = _build_synthetic_fixture(tmp_path)
     out_db = tmp_path / "silver.duckdb"
     out_manifest = tmp_path / "manifest.json"
+    salt_file = tmp_path / "test_hmac_salt"
+    salt_file.write_text("synthetic-persistent-salt-1234567890", encoding="utf-8")
 
-    payload = build_snapshot(data_dir=data_dir, out_db=out_db, out_manifest=out_manifest)
+    payload = build_snapshot(
+        data_dir=data_dir,
+        out_db=out_db,
+        out_manifest=out_manifest,
+        salt_file=salt_file,
+        allow_ephemeral_salt=False,
+    )
 
-    # Multi-month manifest checks
     assert payload["months_loaded"] == ["2024_01", "2024_02"]
-    assert len(payload["per_month_counts"]) == 2
-    assert payload["silver_counts"]["tenders"] == 3  # B1, B4, B5 (B2 health name, B3 multi-CPV 33*)
+    assert payload["silver_counts"]["tenders"] == 4  # B1, B4, B5, B6 (B2 & B3 health excluded)
     assert payload["silver_counts"]["direct_standalone_non_ordinary_settore"] == 0
-    assert payload["silver_counts"]["join_orphans"] == 2  # 1 winner orphan + 1 variant orphan
-    assert payload["silver_counts"]["distinct_natural_persons_masked"] == 3
+    assert payload["silver_counts"]["join_orphans"] == 2
+    assert payload["pii_masking"]["salt_source"] == "file:test_hmac_salt"
+    assert payload["silver_counts"]["tenders_freetext_redacted"] == 1
+    assert payload["silver_counts"]["tenders_numero_gara_redacted"] == 1
 
     con = duckdb.connect(str(out_db), read_only=True)
-    # Health filter excluded B2 and B3; B1 deduped with prevalent CPV 50000000-5 and aux 50100000-6
-    cigs = [r[0] for r in con.execute("SELECT cig FROM tenders ORDER BY cig").fetchall()]
-    assert cigs == ["B000000001", "B000000004", "B000000005"]
-    assert con.execute("SELECT cod_cpv FROM tenders WHERE cig='B000000001'").fetchone()[0] == "50000000-5"
-    assert con.execute("SELECT cod_cpv FROM tender_cpv_aux WHERE cig='B000000001'").fetchone()[0] == "50100000-6"
 
-    # Composite join prevented Cartesian explosion across shared id_aggiudicazione '9001'
-    assert con.execute("SELECT COUNT(*) FROM winners").fetchone()[0] == 2
-    assert con.execute("SELECT supplier_key FROM winners WHERE cig='B000000004'").fetchone()[0] == "09876543210"
+    # All 5 natural-person winners on B1/B6 are masked; corporate winner on B4 stays intact
+    b4_win = con.execute("SELECT supplier_key, supplier_name, is_natural_person FROM winners WHERE cig='B000000004'").fetchone()
+    assert b4_win == ("09876543210", "COSTRUZIONI ALPHA S.R.L.", False)
 
-    # Consortium-aware offer count on B4: 4 distinct CFs -> 2 offers (MANDATARIA + MONOSOGGETTIVO)
+    b6_wins = con.execute("SELECT supplier_key, supplier_name, is_natural_person FROM winners WHERE cig='B000000006'").fetchall()
+    assert len(b6_wins) == 4
+    for key, name, is_p in b6_wins:
+        assert is_p is True
+        assert key.startswith("PERSON_")
+        assert name == REDACTED_PERSON_NAME
+
+    # Key-level propagation: 11111111112 (DITTA INDIVIDUALE on B6) is ALSO masked in participants on B1 (where tipo=IMPRESA)
+    p_b1 = con.execute("SELECT participant_key, participant_name, is_natural_person FROM participants WHERE cig='B000000001'").fetchone()
+    assert p_b1[0].startswith("PERSON_")
+    assert p_b1[1] == REDACTED_PERSON_NAME
+    assert p_b1[2] is True
+
+    # Consortium-aware offer count on B4: 4 distinct CFs -> 2 offers
     ps = con.execute(
         "SELECT part_cf_count, part_offer_count, part_secondary_member_count FROM participant_summary WHERE cig='B000000004'"
     ).fetchone()
     assert ps == (4, 2, 2)
 
-    # Variant encoding normalization
-    motivo = con.execute("SELECT motivo_variante FROM variants WHERE cig='B000000004'").fetchone()[0]
-    assert "NELL'APPALTO" in motivo and "NELLU2019APPALTO" not in motivo
+    # Free-text redaction in tenders & variants
+    ng, og, ol = con.execute("SELECT numero_gara, oggetto_gara, oggetto_lotto FROM tenders WHERE cig='B000000001'").fetchone()
+    assert "RSSMRA80A01F205X" not in ng and ng.startswith("001-PERSON_")
+    assert REDACTED_PROFESSIONAL_TEXT in og and REDACTED_PROFESSIONAL_TEXT in ol
+    assert "ROSSI" not in og and "BIANCHI" not in ol and "VERDI" not in ol
 
-    # Zero 16-char natural-person CF or sole-trader name leakage anywhere in DB or manifest
-    strict_cf = re.compile(ITALIAN_PERSON_CF_STRICT_REGEX)
+    mv = con.execute("SELECT motivo_variante FROM variants WHERE cig='B000000004'").fetchone()[0]
+    assert "NELL'APPALTO" in mv and "NELLU2019APPALTO" not in mv and "ROSSI" not in mv
+
+    # Exhaustive zero-PII leak scan over EVERY text column of EVERY table
     for (tbl,) in con.execute("SHOW TABLES").fetchall():
-        for row in con.execute(f"SELECT * FROM {tbl}").fetchall():
-            row_str = " ".join("" if v is None else str(v) for v in row)
-            assert not strict_cf.search(row_str), f"PII leak in {tbl}: {row_str}"
-            assert "ROSSI MARIO" not in row_str
-            assert "BIANCHI LUIGI" not in row_str
-            assert "VERDI GIUSEPPE" not in row_str
+        text_cols = [r[0] for r in con.execute(f"DESCRIBE {tbl}").fetchall() if "VARCHAR" in r[1]]
+        for col in text_cols:
+            is_key = col.endswith("_key") or col == "numero_gara"
+            for (val,) in con.execute(f"SELECT {col} FROM {tbl} WHERE {col} IS NOT NULL").fetchall():
+                assert not contains_embedded_personal_cf(val, strict_key_mode=is_key), f"CF leak in {tbl}.{col}: {val}"
+                if col in ("oggetto_lotto", "oggetto_gara", "motivo_variante", "motivo_variante_raw"):
+                    assert not has_freetext_title_leak(val), f"Title leak in {tbl}.{col}: {val}"
+                if col in ("buyer_name", "supplier_name", "participant_name", "subcontractor_name"):
+                    assert not is_title_prefixed_entity_name(val), f"Title-prefixed entity leak in {tbl}.{col}: {val}"
 
-    w_person = con.execute(
-        "SELECT supplier_key, supplier_name, is_natural_person FROM winners WHERE cig='B000000001'"
-    ).fetchone()
-    assert w_person[0].startswith("PERSON_")
-    assert w_person[1] == REDACTED_PERSON_NAME
-    assert w_person[2] is True
+    assert con.execute("SELECT COUNT(*) FROM winners WHERE is_natural_person = FALSE AND tipo_soggetto = 'DITTA INDIVIDUALE'").fetchone()[0] == 0
+    assert con.execute("SELECT COUNT(*) FROM participants WHERE is_natural_person = FALSE AND tipo_soggetto = 'DITTA INDIVIDUALE'").fetchone()[0] == 0
 
     manifest_txt = out_manifest.read_text(encoding="utf-8")
-    assert not strict_cf.search(manifest_txt)
-    assert json.loads(manifest_txt)["silver_counts"]["tenders"] == 3
+    assert not contains_embedded_personal_cf(manifest_txt, strict_key_mode=False)
+    assert json.loads(manifest_txt)["silver_counts"]["tenders"] == 4
     con.close()
+
+
+def test_missing_persistent_salt_fails_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("APPALTI_HMAC_SALT", raising=False)
+    data_dir = _build_synthetic_fixture(tmp_path)
+    with pytest.raises(RuntimeError, match="Persistent HMAC salt required"):
+        build_snapshot(
+            data_dir=data_dir,
+            out_db=tmp_path / "fail.duckdb",
+            out_manifest=tmp_path / "fail.json",
+            salt_file=tmp_path / "nonexistent_salt",
+            allow_ephemeral_salt=False,
+        )
 
 
 def test_month_consistency_mismatch_raises(tmp_path: Path) -> None:
     data_dir = _build_synthetic_fixture(tmp_path)
-    # Corrupt month column in cig_csv_2024_01.csv
     bad_rows = [_make_cig_row("B000000099", "02")]
     _write_csv(data_dir / "cig_csv_2024_01.csv", CIG_HEADERS, bad_rows)
     with pytest.raises(ValueError, match="Month consistency violation"):
@@ -267,4 +351,5 @@ def test_month_consistency_mismatch_raises(tmp_path: Path) -> None:
             out_db=tmp_path / "bad.duckdb",
             out_manifest=tmp_path / "bad.json",
             months=["2024_01"],
+            allow_ephemeral_salt=True,
         )

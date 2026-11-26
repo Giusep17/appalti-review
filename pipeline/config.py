@@ -17,10 +17,43 @@ HEALTH_BUYER_REGEX = (
 # Tax code classification regexes (post-normalization)
 CF_CORP_11D_REGEX = r"^[0-9]{11}$"
 CF_PERSON_16A_REGEX = r"^[A-Z0-9]{16}$"
-# Stricter Italian codice fiscale format for zero-PII leak verification tests
-ITALIAN_PERSON_CF_STRICT_REGEX = r"\b[A-Z]{6}[0-9]{2}[A-Z][0-9]{2}[A-Z][0-9]{3}[A-Z]\b"
+
+# Unanchored Italian natural-person Codice Fiscale pattern (incl. omocodia letters LMNPQRSTUV)
+# Month character in valid Italian CFs is restricted to ABCDEHLMPRST.
+CF_PERSON_UNANCHORED_REGEX = (
+    r"[A-Z]{6}[0-9LMNPQRSTUV]{2}[ABCDEHLMPRST][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z]"
+)
+# Broader unanchored pattern (any A-Z month char) used on key columns
+CF_PERSON_UNANCHORED_BROAD_REGEX = (
+    r"[A-Z]{6}[0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z]"
+)
+
+# Title-prefixed or mid-name professional titles in entity names (Italian sole professionals)
+TITLE_PREFIX_ENTITY_REGEX = (
+    r"(^|[^A-Z])(ING|ARCH|AVV|DOTT\.?SSA|DOTT|DR\.?SSA|DR|GEOM|GEOL|PER\.?\s*IND|RAG|PROF\.?SSA|PROF|AGR)"
+    r"(\.\s*|\s+)[A-Z]"
+)
+TITLE_PREFIX_STRICT_START_REGEX = (
+    r"^(ING|ARCH|AVV|DOTT\.?SSA|DOTT|DR\.?SSA|DR|GEOM|GEOL|PER\.?\s*IND|RAG|PROF\.?SSA|PROF|AGR)(\.|\s)"
+)
+
+# Legal-form / corporate / institutional tokens exempting bare 2-3 word 11-digit entities
+LEGAL_FORM_OR_INSTITUTION_REGEX = (
+    r"(^|[^A-Z])("
+    r"S\.?R\.?L\.?S?\.?|S\.?P\.?A\.?|S\.?N\.?C\.?|S\.?A\.?S\.?|S\.?C\.?A\.?R\.?L\.?|"
+    r"S\.?C\.?R\.?L\.?|S\.?C\.?S\.?|S\.?C\.?P\.?A\.?|S\.?T\.?P\.?|S\.?S\.?|"
+    r"COOP|COOPERATIVA|CONSORZIO|FONDAZIONE|ASSOCIAZIONE|ONLUS|A\.?P\.?S\.?|O\.?D\.?V\.?|"
+    r"E\.?T\.?S\.?|A\.?S\.?D\.?|S\.?S\.?D\.?|SOCIETA|SOCIETÀ|GMBH|LTD|LLC|INC|B\.?V\.?|"
+    r"N\.?V\.?|A\.?G\.?|A\.?B\.?|CORP|GROUP|GRUPPO|HOLDING|ITALIA|EUROPE|EUROPA|"
+    r"COMUNE|PROVINCIA|REGIONE|UNIVERSITA|UNIVERSITÀ|ISTITUTO|ENTE|BANCA|POSTE|"
+    r"ASSICURAZIONI|AZIENDA|PARROCCHIA|DIOCESI|CROCE|PRO\s+LOCO|CAMERA|ORDINE|COLLEGIO|"
+    r"IMPRESA\s+INESISTENTE|ASSOCIAT[IO]|&"
+    r")([^A-Z]|$)"
+)
 
 REDACTED_PERSON_NAME = "[SOLE TRADER — REDACTED]"
+REDACTED_PROFESSIONAL_TEXT = "[PROFESSIONISTA — REDACTED]"
+REDACTED_CF_TEXT = "[CF — REDACTED]"
 
 # Non-lead / secondary consortium & auxiliary roles excluded from consortium-aware offer count
 SECONDARY_CONSORTIUM_ROLES_EXACT: tuple[str, ...] = (
@@ -37,7 +70,7 @@ SECONDARY_CONSORTIUM_ROLE_LIKE: tuple[str, ...] = (
     "SUBAPPALTATORE QUALIFICANTE%",
 )
 
-# Expected frozen Jan 2026 analytic companion files + Nov CUP tag file
+
 @dataclass(frozen=True)
 class CompanionFileSpec:
     logical_name: str
@@ -56,7 +89,6 @@ COMPANION_FILES: tuple[CompanionFileSpec, ...] = (
     CompanionFileSpec("cup", "cup_csv.csv", "tag_and_lineage", "2026-11-03"),
 )
 
-# Lineage-demo-only files (never merged into analytic snapshot)
 LINEAGE_DEMO_FILES: tuple[CompanionFileSpec, ...] = (
     CompanionFileSpec(
         "partecipanti_oct",

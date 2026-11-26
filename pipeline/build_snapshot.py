@@ -1,10 +1,13 @@
 """M1 Offline N-Month Bronze -> Silver Ingestion Pipeline (Python + DuckDB).
 
 Security invariant:
-    Raw ANAC CSVs are ingested into an IN-MEMORY DuckDB connection. All 16-char
-    natural-person tax codes (sole traders) are HMAC-SHA256 pseudonymized and
-    their names redacted BEFORE writing curated silver tables into the output
-    DuckDB file on disk. Zero unmasked natural-person PII ever touches disk.
+    Raw ANAC CSVs are ingested into an IN-MEMORY DuckDB connection. Every natural
+    person (16-char CF, embedded CF in OTHER-class codes, tipo_soggetto='DITTA
+    INDIVIDUALE', professional title-prefixed names, and bare 2-3 word probable
+    sole-trader names) is HMAC-SHA256 pseudonymized and redacted — with key-level
+    propagation across all entity tables — and free-text fields (`oggetto_lotto`,
+    `oggetto_gara`, `numero_gara`, `motivo_variante`) are scrubbed BEFORE writing
+    curated silver tables to disk. Zero unmasked PII ever touches disk.
 """
 
 from __future__ import annotations
@@ -35,7 +38,12 @@ from pipeline.manifest import (
     discover_cig_month_files,
     load_manifest_tsv,
 )
-from pipeline.pii import load_hmac_salt, mask_person_tax_code
+from pipeline.pii import (
+    is_natural_person_entity,
+    load_hmac_salt,
+    mask_person_tax_code,
+    redact_free_text,
+)
 
 
 def _sql_quote(value: str) -> str:
@@ -43,7 +51,6 @@ def _sql_quote(value: str) -> str:
 
 
 def _sql_escape_opt(escape_char: str) -> str:
-    # DuckDB expects single-byte escape literal: escape='"' or escape='\'
     return f"'{escape_char}'"
 
 
@@ -120,6 +127,8 @@ def build_snapshot(
     region: str = TARGET_REGION,
     verify_sha256: bool = False,
     salt_env_var: str = "APPALTI_HMAC_SALT",
+    salt_file: Path | None = None,
+    allow_ephemeral_salt: bool = False,
 ) -> dict[str, Any]:
     """Build curated, PII-masked silver DuckDB snapshot + snapshot_manifest.json."""
     data_dir = data_dir.expanduser().resolve()
@@ -128,7 +137,11 @@ def build_snapshot(
     out_db.parent.mkdir(parents=True, exist_ok=True)
     out_manifest.parent.mkdir(parents=True, exist_ok=True)
 
-    salt_bytes, salt_source = load_hmac_salt(salt_env_var)
+    salt_bytes, salt_source = load_hmac_salt(
+        env_var=salt_env_var,
+        salt_file=salt_file,
+        allow_ephemeral=allow_ephemeral_salt,
+    )
     manifest_entries = load_manifest_tsv(data_dir)
     cig_files = discover_cig_month_files(data_dir, months=months)
 
@@ -159,7 +172,6 @@ def build_snapshot(
         )
         row_cnt = int(con.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
 
-        # Verify every row's anno_pubblicazione and mese_pubblicazione match filename
         bad_ym = int(
             con.execute(
                 f"SELECT COUNT(*) FROM {tbl} "
@@ -202,7 +214,6 @@ def build_snapshot(
         FROM bronze_cig_all
     """)
 
-    # Track cross-month duplicate CIGs across N monthly files
     cross_month_dup_cigs = int(
         con.execute("""
             SELECT COUNT(*) FROM (
@@ -223,7 +234,6 @@ def build_snapshot(
         GROUP BY cig_norm
     """)
 
-    # Canonical 1-row-per-CIG for target region (non-health)
     con.execute(f"""
         CREATE TEMP TABLE silver_tenders_raw AS
         WITH ranked AS (
@@ -248,9 +258,9 @@ def build_snapshot(
             _source_file AS source_file,
             raw_row_count,
             UPPER(TRIM(COALESCE(cig_accordo_quadro, ''))) AS cig_accordo_quadro,
-            TRIM(COALESCE(numero_gara, '')) AS numero_gara,
-            TRIM(COALESCE(oggetto_gara, '')) AS oggetto_gara,
-            TRIM(COALESCE(oggetto_lotto, '')) AS oggetto_lotto,
+            TRIM(COALESCE(numero_gara, '')) AS numero_gara_raw,
+            TRIM(COALESCE(oggetto_gara, '')) AS oggetto_gara_raw,
+            TRIM(COALESCE(oggetto_lotto, '')) AS oggetto_lotto_raw,
             TRY_CAST(importo_complessivo_gara AS DOUBLE) AS importo_complessivo_gara,
             TRY_CAST(n_lotti_componenti AS INTEGER) AS n_lotti_componenti,
             TRY_CAST(importo_lotto AS DOUBLE) AS importo_lotto,
@@ -292,7 +302,6 @@ def build_snapshot(
         WHERE rn = 1
     """)
 
-    # Secondary CPV rows for multi-CPV tenders in slice
     con.execute("""
         CREATE TEMP TABLE silver_tender_cpv_aux AS
         SELECT DISTINCT
@@ -306,7 +315,6 @@ def build_snapshot(
           AND TRIM(COALESCE(t.cod_cpv, '')) <> s.cod_cpv
     """)
 
-    # Compute per-month summary counts for snapshot_manifest.json
     per_month_rows = con.execute(f"""
         WITH m_raw AS (
             SELECT
@@ -358,7 +366,6 @@ def build_snapshot(
         for r in per_month_rows
     ]
 
-    # Free huge nationwide bronze_cig tables now that slice tenders & stats are materialized
     con.execute("DROP TABLE bronze_cig_tagged")
     con.execute("DROP TABLE bronze_cig_all")
     con.execute("DROP TABLE cig_health_flags")
@@ -373,7 +380,6 @@ def build_snapshot(
         esc = entry.escape_char if entry else spec.escape
         csv_expr = _read_csv_sql(fpath, esc)
 
-        # Count raw rows strictly before filtering to slice CIGs
         raw_cnt = int(con.execute(f"SELECT COUNT(*) FROM {csv_expr}").fetchone()[0])
         rec = _validate_manifest_file(fpath, raw_cnt, entry, verify_sha256)
         rec["role"] = spec.role
@@ -391,7 +397,6 @@ def build_snapshot(
         """)
 
     # 4. Deduplicate & transform companion tables using composite (cig, id_aggiudicazione) keys
-    # 4a. Awards (aggiudicazioni)
     con.execute("""
         CREATE TEMP TABLE silver_awards AS
         WITH exact_dedup AS (
@@ -415,7 +420,6 @@ def build_snapshot(
         GROUP BY 1, 2
     """)
 
-    # 4b. Winners (aggiudicatari) — strict composite join (cig, id_aggiudicazione) + quarantine orphans
     norm_win_cf = _normalize_cf_sql("w.codice_fiscale")
     con.execute(f"""
         CREATE TEMP TABLE winners_joined AS
@@ -434,7 +438,6 @@ def build_snapshot(
          AND TRIM(COALESCE(w.id_aggiudicazione, '')) = a.id_aggiudicazione
     """)
 
-    # 4c. Participants (partecipanti_base) — exact full-row dedup + consortium-aware offer count
     norm_part_cf = _normalize_cf_sql("codice_fiscale")
     sec_pred = _secondary_role_predicate("ruolo")
     con.execute(f"""
@@ -450,7 +453,6 @@ def build_snapshot(
         FROM slice_partecipanti_base_raw
     """)
 
-    # 4d. Variants (varianti) — strict composite join (cig, id_aggiudicazione) + quarantine orphans
     con.execute("""
         CREATE TEMP TABLE variants_joined AS
         SELECT DISTINCT
@@ -475,7 +477,6 @@ def build_snapshot(
          AND TRIM(COALESCE(v.id_aggiudicazione, '')) = a.id_aggiudicazione
     """)
 
-    # 4e. Subcontracts (subappalti)
     norm_sub_cf = _normalize_cf_sql("codice_fiscale")
     norm_sub_buyer = _normalize_cf_sql("cf_subappaltante")
     con.execute(f"""
@@ -495,7 +496,6 @@ def build_snapshot(
         FROM slice_subappalti_raw
     """)
 
-    # 4f. CUP tags (Nov 2026 as-of)
     con.execute("""
         CREATE TEMP TABLE silver_cup_tags AS
         SELECT DISTINCT
@@ -506,26 +506,104 @@ def build_snapshot(
         WHERE TRIM(COALESCE(CUP, '')) <> ''
     """)
 
-    # 5. Collect ALL distinct 16-char natural-person CFs across slice & build Python HMAC map
-    person_cfs_rows = con.execute("""
-        SELECT DISTINCT cf_norm FROM (
-            SELECT buyer_cf_raw_norm AS cf_norm FROM silver_tenders_raw WHERE buyer_cf_class = 'PERSON_16A'
+    # 5. Hardened natural-person classification across ALL entity tables + key-level propagation
+    all_entity_rows = con.execute("""
+        SELECT DISTINCT cf_norm, name_raw, tipo_soggetto FROM (
+            SELECT buyer_cf_raw_norm AS cf_norm, buyer_name_raw AS name_raw, '' AS tipo_soggetto
+            FROM silver_tenders_raw
             UNION ALL
-            SELECT cf_norm FROM winners_joined WHERE cf_class = 'PERSON_16A'
+            SELECT cf_norm, name_raw, tipo_soggetto FROM winners_joined
             UNION ALL
-            SELECT cf_norm FROM participants_dedup_raw WHERE cf_class = 'PERSON_16A'
+            SELECT cf_norm, name_raw, tipo_soggetto FROM participants_dedup_raw
             UNION ALL
-            SELECT cf_norm FROM subcontracts_dedup_raw WHERE cf_class = 'PERSON_16A'
+            SELECT cf_norm, name_raw, '' AS tipo_soggetto FROM subcontracts_dedup_raw
             UNION ALL
-            SELECT subappaltante_cf_norm AS cf_norm FROM subcontracts_dedup_raw
-            WHERE subappaltante_cf_class = 'PERSON_16A'
+            SELECT subappaltante_cf_norm AS cf_norm, '' AS name_raw, '' AS tipo_soggetto
+            FROM subcontracts_dedup_raw
         )
     """).fetchall()
 
+    # Propagate natural-person status across every row sharing the same non-empty cf_norm
+    masked_cf_set: set[str] = set()
+    masked_nameless_person_names: set[str] = set()
+    for cf_norm, name_raw, tipo_soggetto in all_entity_rows:
+        if is_natural_person_entity(cf_norm, name_raw, tipo_soggetto):
+            if cf_norm:
+                masked_cf_set.add(cf_norm)
+            elif name_raw:
+                masked_nameless_person_names.add(name_raw)
+
     con.execute("CREATE TEMP TABLE pii_hmac_map (cf_norm VARCHAR PRIMARY KEY, cf_masked VARCHAR)")
-    if person_cfs_rows:
-        mapped = [(cf, mask_person_tax_code(cf, salt_bytes)) for (cf,) in person_cfs_rows]
-        con.executemany("INSERT INTO pii_hmac_map VALUES (?, ?)", mapped)
+    if masked_cf_set:
+        con.executemany(
+            "INSERT INTO pii_hmac_map VALUES (?, ?)",
+            [(cf, mask_person_tax_code(cf, salt_bytes)) for cf in sorted(masked_cf_set)],
+        )
+
+    con.execute("CREATE TEMP TABLE pii_name_only_map (name_raw VARCHAR PRIMARY KEY, cf_masked VARCHAR)")
+    if masked_nameless_person_names:
+        con.executemany(
+            "INSERT INTO pii_name_only_map VALUES (?, ?)",
+            [
+                (nm, mask_person_tax_code(nm.upper(), salt_bytes))
+                for nm in sorted(masked_nameless_person_names)
+            ],
+        )
+
+    # 5b. Scrub free-text fields in tenders (`numero_gara`, `oggetto_gara`, `oggetto_lotto`)
+    tender_text_rows = con.execute("""
+        SELECT cig, numero_gara_raw, oggetto_gara_raw, oggetto_lotto_raw
+        FROM silver_tenders_raw
+    """).fetchall()
+    redacted_tender_texts: list[tuple[str, str, str, str]] = []
+    redacted_freetext_cigs = 0
+    redacted_numero_gara_cnt = 0
+    for cig, ng_raw, og_raw, ol_raw in tender_text_rows:
+        ng_clean = redact_free_text(ng_raw, salt=salt_bytes, preserve_key=True)
+        og_clean = redact_free_text(og_raw)
+        ol_clean = redact_free_text(ol_raw)
+        if ng_clean != ng_raw:
+            redacted_numero_gara_cnt += 1
+        if og_clean != og_raw or ol_clean != ol_raw:
+            redacted_freetext_cigs += 1
+        redacted_tender_texts.append((cig, ng_clean, og_clean, ol_clean))
+
+    con.execute("""
+        CREATE TEMP TABLE tender_text_clean (
+            cig VARCHAR PRIMARY KEY,
+            numero_gara VARCHAR,
+            oggetto_gara VARCHAR,
+            oggetto_lotto VARCHAR
+        )
+    """)
+    if redacted_tender_texts:
+        con.executemany("INSERT INTO tender_text_clean VALUES (?, ?, ?, ?)", redacted_tender_texts)
+
+    # Scrub free-text fields in variants (`motivo_variante`, `motivo_variante_raw`)
+    variant_text_rows = con.execute("""
+        SELECT cig, id_aggiudicazione, variant_key, motivo_variante, motivo_variante_raw
+        FROM variants_joined
+        WHERE matched_award = TRUE
+    """).fetchall()
+    redacted_variant_texts: list[tuple[str, str, str, str, str]] = []
+    for cig, id_agg, vkey, mv, mv_raw in variant_text_rows:
+        redacted_variant_texts.append(
+            (cig, id_agg, vkey, redact_free_text(mv), redact_free_text(mv_raw))
+        )
+    con.execute("""
+        CREATE TEMP TABLE variant_text_clean (
+            cig VARCHAR,
+            id_aggiudicazione VARCHAR,
+            variant_key VARCHAR,
+            motivo_variante VARCHAR,
+            motivo_variante_raw VARCHAR
+        )
+    """)
+    if redacted_variant_texts:
+        con.executemany(
+            "INSERT INTO variant_text_clean VALUES (?, ?, ?, ?, ?)",
+            redacted_variant_texts,
+        )
 
     # 6. Attach fresh output DuckDB file and write ONLY PII-masked silver tables
     con.execute(f"ATTACH {_sql_quote(str(out_db))} AS silver")
@@ -538,9 +616,9 @@ def build_snapshot(
             t.source_file,
             t.raw_row_count,
             t.cig_accordo_quadro,
-            t.numero_gara,
-            t.oggetto_gara,
-            t.oggetto_lotto,
+            tc.numero_gara,
+            tc.oggetto_gara,
+            tc.oggetto_lotto,
             t.importo_complessivo_gara,
             t.n_lotti_componenti,
             t.importo_lotto,
@@ -557,10 +635,12 @@ def build_snapshot(
             t.tipo_scelta_contraente,
             t.cod_modalita_realizzazione,
             t.modalita_realizzazione,
-            COALESCE(m.cf_masked, t.buyer_cf_raw_norm) AS buyer_key,
+            COALESCE(m.cf_masked, mn.cf_masked, t.buyer_cf_raw_norm) AS buyer_key,
             t.buyer_cf_class,
-            CASE WHEN m.cf_masked IS NOT NULL THEN TRUE ELSE FALSE END AS buyer_is_natural_person,
-            CASE WHEN m.cf_masked IS NOT NULL THEN {_sql_quote(REDACTED_PERSON_NAME)} ELSE t.buyer_name_raw END
+            CASE WHEN (m.cf_masked IS NOT NULL OR mn.cf_masked IS NOT NULL) THEN TRUE ELSE FALSE END
+                AS buyer_is_natural_person,
+            CASE WHEN (m.cf_masked IS NOT NULL OR mn.cf_masked IS NOT NULL)
+                 THEN {_sql_quote(REDACTED_PERSON_NAME)} ELSE t.buyer_name_raw END
                 AS buyer_name,
             t.sezione_regionale,
             t.cod_cpv,
@@ -571,7 +651,9 @@ def build_snapshot(
             t.is_pnrr_pnc,
             t.proc_bucket
         FROM silver_tenders_raw t
+        JOIN tender_text_clean tc ON t.cig = tc.cig
         LEFT JOIN pii_hmac_map m ON t.buyer_cf_raw_norm = m.cf_norm
+        LEFT JOIN pii_name_only_map mn ON t.buyer_cf_raw_norm = '' AND t.buyer_name_raw = mn.name_raw
     """)
 
     con.execute("CREATE TABLE silver.tender_cpv_aux AS SELECT * FROM silver_tender_cpv_aux")
@@ -582,15 +664,18 @@ def build_snapshot(
         SELECT DISTINCT
             w.cig,
             w.id_aggiudicazione,
-            COALESCE(m.cf_masked, w.cf_norm) AS supplier_key,
+            COALESCE(m.cf_masked, mn.cf_masked, w.cf_norm) AS supplier_key,
             w.cf_class AS supplier_cf_class,
-            CASE WHEN m.cf_masked IS NOT NULL THEN TRUE ELSE FALSE END AS is_natural_person,
-            CASE WHEN m.cf_masked IS NOT NULL THEN {_sql_quote(REDACTED_PERSON_NAME)} ELSE w.name_raw END
+            CASE WHEN (m.cf_masked IS NOT NULL OR mn.cf_masked IS NOT NULL) THEN TRUE ELSE FALSE END
+                AS is_natural_person,
+            CASE WHEN (m.cf_masked IS NOT NULL OR mn.cf_masked IS NOT NULL)
+                 THEN {_sql_quote(REDACTED_PERSON_NAME)} ELSE w.name_raw END
                 AS supplier_name,
             w.ruolo,
             w.tipo_soggetto
         FROM winners_joined w
         LEFT JOIN pii_hmac_map m ON w.cf_norm = m.cf_norm
+        LEFT JOIN pii_name_only_map mn ON w.cf_norm = '' AND w.name_raw = mn.name_raw
         WHERE w.matched_award = TRUE
     """)
 
@@ -598,19 +683,21 @@ def build_snapshot(
         CREATE TABLE silver.participants AS
         SELECT DISTINCT
             p.cig,
-            COALESCE(m.cf_masked, p.cf_norm) AS participant_key,
+            COALESCE(m.cf_masked, mn.cf_masked, p.cf_norm) AS participant_key,
             p.cf_class AS participant_cf_class,
-            CASE WHEN m.cf_masked IS NOT NULL THEN TRUE ELSE FALSE END AS is_natural_person,
-            CASE WHEN m.cf_masked IS NOT NULL THEN {_sql_quote(REDACTED_PERSON_NAME)} ELSE p.name_raw END
+            CASE WHEN (m.cf_masked IS NOT NULL OR mn.cf_masked IS NOT NULL) THEN TRUE ELSE FALSE END
+                AS is_natural_person,
+            CASE WHEN (m.cf_masked IS NOT NULL OR mn.cf_masked IS NOT NULL)
+                 THEN {_sql_quote(REDACTED_PERSON_NAME)} ELSE p.name_raw END
                 AS participant_name,
             p.ruolo,
             p.tipo_soggetto,
             p.is_secondary_consortium_role
         FROM participants_dedup_raw p
         LEFT JOIN pii_hmac_map m ON p.cf_norm = m.cf_norm
+        LEFT JOIN pii_name_only_map mn ON p.cf_norm = '' AND p.name_raw = mn.name_raw
     """)
 
-    # Per-CIG consortium-aware offer summary (DATA_CONTRACT.md §4.1)
     con.execute("""
         CREATE TABLE silver.participant_summary AS
         WITH agg AS (
@@ -646,18 +733,22 @@ def build_snapshot(
     con.execute("""
         CREATE TABLE silver.variants AS
         SELECT DISTINCT
-            cig,
-            id_aggiudicazione,
-            id_variante,
-            variant_key,
-            cod_motivo_variante,
-            motivo_variante,
-            motivo_variante_raw,
-            data_approvazione_variante,
-            data_atto_aggiuntivo,
-            cig_proroga
-        FROM variants_joined
-        WHERE matched_award = TRUE
+            v.cig,
+            v.id_aggiudicazione,
+            v.id_variante,
+            v.variant_key,
+            v.cod_motivo_variante,
+            vc.motivo_variante,
+            vc.motivo_variante_raw,
+            v.data_approvazione_variante,
+            v.data_atto_aggiuntivo,
+            v.cig_proroga
+        FROM variants_joined v
+        JOIN variant_text_clean vc
+          ON v.cig = vc.cig
+         AND v.id_aggiudicazione = vc.id_aggiudicazione
+         AND v.variant_key = vc.variant_key
+        WHERE v.matched_award = TRUE
     """)
 
     con.execute(f"""
@@ -667,10 +758,12 @@ def build_snapshot(
             s.id_subappalto,
             COALESCE(mb.cf_masked, s.subappaltante_cf_norm) AS subappaltante_key,
             s.subappaltante_cf_class,
-            COALESCE(ms.cf_masked, s.cf_norm) AS subcontractor_key,
+            COALESCE(ms.cf_masked, mn.cf_masked, s.cf_norm) AS subcontractor_key,
             s.cf_class AS subcontractor_cf_class,
-            CASE WHEN ms.cf_masked IS NOT NULL THEN TRUE ELSE FALSE END AS is_natural_person,
-            CASE WHEN ms.cf_masked IS NOT NULL THEN {_sql_quote(REDACTED_PERSON_NAME)} ELSE s.name_raw END
+            CASE WHEN (ms.cf_masked IS NOT NULL OR mn.cf_masked IS NOT NULL) THEN TRUE ELSE FALSE END
+                AS is_natural_person,
+            CASE WHEN (ms.cf_masked IS NOT NULL OR mn.cf_masked IS NOT NULL)
+                 THEN {_sql_quote(REDACTED_PERSON_NAME)} ELSE s.name_raw END
                 AS subcontractor_name,
             s.ruolo,
             s.data_autorizzazione,
@@ -679,21 +772,22 @@ def build_snapshot(
         FROM subcontracts_dedup_raw s
         LEFT JOIN pii_hmac_map mb ON s.subappaltante_cf_norm = mb.cf_norm
         LEFT JOIN pii_hmac_map ms ON s.cf_norm = ms.cf_norm
+        LEFT JOIN pii_name_only_map mn ON s.cf_norm = '' AND s.name_raw = mn.name_raw
     """)
 
     con.execute("CREATE TABLE silver.cup_tags AS SELECT * FROM silver_cup_tags")
 
-    # Quarantined composite-join orphans (masked!)
     con.execute("""
         CREATE TABLE silver.join_orphans AS
         SELECT
             'aggiudicatari' AS source_table,
             w.cig,
             w.id_aggiudicazione,
-            COALESCE(m.cf_masked, w.cf_norm) AS entity_key,
+            COALESCE(m.cf_masked, mn.cf_masked, w.cf_norm) AS entity_key,
             'missing_award_for_cig_id_aggiudicazione' AS reason
         FROM winners_joined w
         LEFT JOIN pii_hmac_map m ON w.cf_norm = m.cf_norm
+        LEFT JOIN pii_name_only_map mn ON w.cf_norm = '' AND w.name_raw = mn.name_raw
         WHERE w.matched_award = FALSE
         UNION ALL
         SELECT
@@ -706,26 +800,41 @@ def build_snapshot(
         WHERE v.matched_award = FALSE
     """)
 
-    # Quality & audit metrics table
+    # Detailed PII masking breakdown counts
+    winners_masked_rows = int(
+        con.execute("SELECT COUNT(*) FROM silver.winners WHERE is_natural_person = TRUE").fetchone()[0]
+    )
+    participants_masked_rows = int(
+        con.execute("SELECT COUNT(*) FROM silver.participants WHERE is_natural_person = TRUE").fetchone()[0]
+    )
+    subcontracts_masked_rows = int(
+        con.execute("SELECT COUNT(*) FROM silver.subcontracts WHERE is_natural_person = TRUE").fetchone()[0]
+    )
+
     silver_counts = {
         "tenders": int(con.execute("SELECT COUNT(*) FROM silver.tenders").fetchone()[0]),
         "tender_cpv_aux": int(con.execute("SELECT COUNT(*) FROM silver.tender_cpv_aux").fetchone()[0]),
         "awards": int(con.execute("SELECT COUNT(*) FROM silver.awards").fetchone()[0]),
         "awarded_cigs": int(con.execute("SELECT COUNT(DISTINCT cig) FROM silver.awards").fetchone()[0]),
         "winners": int(con.execute("SELECT COUNT(*) FROM silver.winners").fetchone()[0]),
+        "winners_masked_rows": winners_masked_rows,
         "participants": int(con.execute("SELECT COUNT(*) FROM silver.participants").fetchone()[0]),
+        "participants_masked_rows": participants_masked_rows,
         "participant_cigs": int(
             con.execute("SELECT COUNT(*) FROM silver.participant_summary").fetchone()[0]
         ),
         "variants": int(con.execute("SELECT COUNT(*) FROM silver.variants").fetchone()[0]),
         "variant_cigs": int(con.execute("SELECT COUNT(DISTINCT cig) FROM silver.variants").fetchone()[0]),
         "subcontracts": int(con.execute("SELECT COUNT(*) FROM silver.subcontracts").fetchone()[0]),
+        "subcontracts_masked_rows": subcontracts_masked_rows,
         "subcontract_cigs": int(
             con.execute("SELECT COUNT(DISTINCT cig) FROM silver.subcontracts").fetchone()[0]
         ),
         "cup_tag_cigs": int(con.execute("SELECT COUNT(DISTINCT cig) FROM silver.cup_tags").fetchone()[0]),
         "join_orphans": int(con.execute("SELECT COUNT(*) FROM silver.join_orphans").fetchone()[0]),
-        "distinct_natural_persons_masked": len(person_cfs_rows),
+        "distinct_natural_persons_masked": len(masked_cf_set) + len(masked_nameless_person_names),
+        "tenders_freetext_redacted": redacted_freetext_cigs,
+        "tenders_numero_gara_redacted": redacted_numero_gara_cnt,
         "cross_month_duplicate_cigs": cross_month_dup_cigs,
         "direct_standalone_non_ordinary_settore": int(
             con.execute("""
@@ -746,17 +855,33 @@ def build_snapshot(
 
     built_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     manifest_payload: dict[str, Any] = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "built_utc": built_utc,
         "region": region,
         "licence": ANAC_LICENCE,
-        "analytic_cutoff": "2026-01 (aggiudicazioni/subappalti 2026-01-15, cig 2026-01-16, varianti 2026-01-21, aggiudicatari/partecipanti 2026-01-23)",
+        "analytic_cutoff": (
+            "2026-01 (aggiudicazioni/subappalti 2026-01-15, cig 2026-01-16, "
+            "varianti 2026-01-21, aggiudicatari/partecipanti 2026-01-23)"
+        ),
         "cup_tag_as_of": "2026-11-03 (tag_only, separate from Jan 2026 analytic base)",
         "pii_masking": {
             "algorithm": "HMAC-SHA256 truncated 10 hex",
             "salt_source": salt_source,
             "redacted_name": REDACTED_PERSON_NAME,
-            "distinct_natural_persons_masked": len(person_cfs_rows),
+            "rules": [
+                "16-char CF or unanchored embedded personal CF (incl. omocodia)",
+                "tipo_soggetto = DITTA INDIVIDUALE",
+                "title-prefixed or mid-name professional title",
+                "bare 2-3 word pure-alpha 11-digit entity lacking legal-form token",
+                "key-level propagation across all entity tables",
+                "free-text redaction of personal CFs and professional title+name mentions",
+            ],
+            "distinct_natural_persons_masked": silver_counts["distinct_natural_persons_masked"],
+            "winners_masked_rows": winners_masked_rows,
+            "participants_masked_rows": participants_masked_rows,
+            "subcontracts_masked_rows": subcontracts_masked_rows,
+            "tenders_freetext_redacted": redacted_freetext_cigs,
+            "tenders_numero_gara_redacted": redacted_numero_gara_cnt,
         },
         "months_loaded": [f"{y}_{m}" for y, m, _ in cig_files],
         "cig_files": manifest_cig_files,
@@ -794,6 +919,12 @@ def main() -> None:
         action="store_true",
         help="Recompute and verify SHA-256 of every input CSV against MANIFEST.tsv",
     )
+    parser.add_argument(
+        "--salt-file",
+        type=Path,
+        default=None,
+        help="Optional path to persistent HMAC salt file (defaults to .local/hmac_salt)",
+    )
     args = parser.parse_args()
 
     payload = build_snapshot(
@@ -803,14 +934,19 @@ def main() -> None:
         months=args.months,
         region=args.region,
         verify_sha256=args.verify_sha256,
+        salt_file=args.salt_file,
+        allow_ephemeral_salt=False,
     )
     sc = payload["silver_counts"]
     print(
         f"Built {args.out_db.name}: months={len(payload['months_loaded'])}, "
         f"tenders={sc['tenders']}, awarded_cigs={sc['awarded_cigs']}, "
-        f"winners={sc['winners']}, participants={sc['participants']}, "
+        f"winners={sc['winners']} (masked={sc['winners_masked_rows']}), "
+        f"participants={sc['participants']} (masked={sc['participants_masked_rows']}), "
         f"variants={sc['variants']}, orphans={sc['join_orphans']}, "
-        f"masked_persons={sc['distinct_natural_persons_masked']}"
+        f"distinct_persons_masked={sc['distinct_natural_persons_masked']}, "
+        f"freetext_redacted={sc['tenders_freetext_redacted']}, "
+        f"salt={payload['pii_masking']['salt_source']}"
     )
 
 

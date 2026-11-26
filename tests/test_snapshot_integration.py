@@ -1,15 +1,19 @@
-"""Integration tests against built March 2024 (N=1) and full-year 2024 (N=12) snapshots."""
+"""Integration & exhaustive PII leak tests against March 2024 (N=1) and full-year 2024 (N=12) snapshots."""
 
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 
 import duckdb
 import pytest
 
-from pipeline.config import ITALIAN_PERSON_CF_STRICT_REGEX, REDACTED_PERSON_NAME
+from pipeline.config import REDACTED_PERSON_NAME
+from pipeline.pii import (
+    contains_embedded_personal_cf,
+    has_freetext_title_leak,
+    is_title_prefixed_entity_name,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MARCH_DB = REPO_ROOT / "data" / "lombardia_2024_03.duckdb"
@@ -20,7 +24,20 @@ FULL_MANIFEST = REPO_ROOT / "data" / "snapshot_manifest_2024.json"
 
 def _assert_zero_pii_leakage(db_path: Path, manifest_path: Path) -> None:
     con = duckdb.connect(str(db_path), read_only=True)
-    # 1. Zero unmasked 16-char tax codes in any entity key column
+
+    # 1. Persistent salt required on built non-test snapshots
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    salt_src = manifest["pii_masking"]["salt_source"]
+    assert not salt_src.startswith("ephemeral"), f"Non-test snapshot used ephemeral salt: {salt_src}"
+
+    # 2. Zero unmasked DITTA INDIVIDUALE rows
+    for tbl in ("winners", "participants"):
+        ditta_unmasked = con.execute(
+            f"SELECT COUNT(*) FROM {tbl} WHERE is_natural_person = FALSE AND UPPER(tipo_soggetto) = 'DITTA INDIVIDUALE'"
+        ).fetchone()[0]
+        assert ditta_unmasked == 0, f"Unmasked DITTA INDIVIDUALE in {tbl}: {ditta_unmasked}"
+
+    # 3. Every masked natural person has PERSON_ key and exact redacted name
     checks = [
         ("tenders", "buyer_key", "buyer_name", "buyer_is_natural_person"),
         ("winners", "supplier_key", "supplier_name", "is_natural_person"),
@@ -28,11 +45,6 @@ def _assert_zero_pii_leakage(db_path: Path, manifest_path: Path) -> None:
         ("subcontracts", "subcontractor_key", "subcontractor_name", "is_natural_person"),
     ]
     for tbl, key_col, name_col, flag_col in checks:
-        unmasked_16 = con.execute(
-            f"SELECT COUNT(*) FROM {tbl} WHERE REGEXP_MATCHES({key_col}, '^[A-Z0-9]{{16}}$')"
-        ).fetchone()[0]
-        assert unmasked_16 == 0, f"Unmasked 16-char CF found in {tbl}.{key_col}"
-
         bad_redaction = con.execute(
             f"SELECT COUNT(*) FROM {tbl} "
             f"WHERE {flag_col} = TRUE AND ({name_col} <> ? OR NOT STARTS_WITH({key_col}, 'PERSON_'))",
@@ -40,18 +52,35 @@ def _assert_zero_pii_leakage(db_path: Path, manifest_path: Path) -> None:
         ).fetchone()[0]
         assert bad_redaction == 0, f"Incomplete PII redaction in {tbl}"
 
-    # Check join_orphans and subappaltante_key as well
-    for tbl, col in [("join_orphans", "entity_key"), ("subcontracts", "subappaltante_key")]:
-        unmasked = con.execute(
-            f"SELECT COUNT(*) FROM {tbl} WHERE REGEXP_MATCHES({col}, '^[A-Z0-9]{{16}}$')"
-        ).fetchone()[0]
-        assert unmasked == 0, f"Unmasked 16-char CF found in {tbl}.{col}"
+    # 4. Exhaustive scan of EVERY VARCHAR column of EVERY table:
+    #    - unanchored personal CF (strict on key columns & numero_gara; digit-or-checksum in free text)
+    #    - zero unmasked title-prefixed entity names
+    #    - zero title+name leaks in free-text fields
+    for (tbl,) in con.execute("SHOW TABLES").fetchall():
+        if tbl == "snapshot_manifest":
+            continue
+        text_cols = [r[0] for r in con.execute(f"DESCRIBE {tbl}").fetchall() if "VARCHAR" in r[1]]
+        for col in text_cols:
+            is_key_col = col.endswith("_key")
+            rows = con.execute(f"SELECT DISTINCT {col} FROM {tbl} WHERE {col} IS NOT NULL AND {col} <> ''").fetchall()
+            for (val,) in rows:
+                assert not contains_embedded_personal_cf(val, strict_key_mode=is_key_col), (
+                    f"Embedded personal CF leak in {tbl}.{col}"
+                )
+                if col in ("buyer_name", "supplier_name", "participant_name", "subcontractor_name"):
+                    assert not is_title_prefixed_entity_name(val), (
+                        f"Unmasked title-prefixed entity name in {tbl}.{col}"
+                    )
+                if col in ("oggetto_lotto", "oggetto_gara", "motivo_variante", "motivo_variante_raw"):
+                    assert not has_freetext_title_leak(val), (
+                        f"Unredacted professional title+name in {tbl}.{col}"
+                    )
 
     con.close()
 
-    # 2. Manifest contains no 16-char Italian CF and no salt secret
+    # 5. Manifest JSON free of embedded personal CFs
     m_txt = manifest_path.read_text(encoding="utf-8")
-    assert not re.search(ITALIAN_PERSON_CF_STRICT_REGEX, m_txt)
+    assert not contains_embedded_personal_cf(m_txt, strict_key_mode=False)
 
 
 @pytest.mark.skipif(not MARCH_DB.exists(), reason="March 2024 N=1 snapshot not built")
@@ -64,8 +93,6 @@ def test_march_2024_regression_fixture_exact_parity() -> None:
     assert sc["awarded_cigs"] == 4223
     assert sc["variant_cigs"] == 27
     assert sc["cup_tag_cigs"] == 463
-
-    # Every DIRECT_STANDALONE CIG has settore = 'SETTORI ORDINARI' (Art. 49/50 apply as written)
     assert sc["direct_standalone_non_ordinary_settore"] == 0
 
     con = duckdb.connect(str(MARCH_DB), read_only=True)
@@ -116,14 +143,12 @@ def test_full_year_2024_snapshot_invariants() -> None:
     total_nationwide_rows = sum(m["raw_rows"] for m in manifest["per_month_counts"])
     assert total_nationwide_rows == 1_228_909
 
-    # Seasonality check: Jan (PCP switch-over) smallest, Dec (year-end) largest
     by_month = {m["month"]: m["raw_rows"] for m in manifest["per_month_counts"]}
     assert by_month["2024_01"] == 40_382
     assert by_month["2024_12"] == 148_140
     assert by_month["2024_01"] < by_month["2024_12"]
 
     con = duckdb.connect(str(FULL_DB), read_only=True)
-    # Key uniqueness checks
     assert con.execute("SELECT COUNT(*) - COUNT(DISTINCT cig) FROM tenders").fetchone()[0] == 0
     assert (
         con.execute(
@@ -132,7 +157,6 @@ def test_full_year_2024_snapshot_invariants() -> None:
         == 0
     )
 
-    # Every DIRECT_STANDALONE CIG must have settore = 'SETTORI ORDINARI' (Art. 49/50 scope)
     non_ord = con.execute(
         "SELECT COUNT(*) FROM tenders WHERE proc_bucket = 'DIRECT_STANDALONE' AND settore <> 'SETTORI ORDINARI'"
     ).fetchone()[0]
