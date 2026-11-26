@@ -351,12 +351,13 @@ def seed_postgres(
                 rows = res.fetchall()
                 buf = io.StringIO()
                 writer = csv.writer(buf)
+                null_sentinel = "__APPALTI_NULL__"
                 for row in rows:
-                    writer.writerow(["" if v is None else v for v in row])
+                    writer.writerow([null_sentinel if v is None else v for v in row])
                 buf.seek(0)
                 col_list = ", ".join(cols)
                 with cur.copy(
-                    f"COPY {tbl_name} ({col_list}) FROM STDIN WITH (FORMAT CSV, NULL '')"
+                    f"COPY {tbl_name} ({col_list}) FROM STDIN WITH (FORMAT CSV, NULL '{null_sentinel}')"
                 ) as copy:
                     copy.write(buf.getvalue())
                 counts[tbl_name] = len(rows)
