@@ -1,4 +1,4 @@
-.PHONY: help setup init-salt check-node lint test ingest-march ingest-2024 lineage rules-march rules-2024 seed-dry-run verify-m1 verify-m2 verify-m3 verify
+.PHONY: help setup init-salt check-node lint test ingest-march ingest-2024 lineage rules-march rules-2024 seed-dry-run web-verify verify-m1 verify-m2 verify-m3 verify-m4 verify
 
 PYTHON ?= .venv/bin/python
 PYTEST ?= .venv/bin/pytest
@@ -19,10 +19,12 @@ help:
 	@echo "  seed-dry-run  Export PII-verified Postgres seed bundle to data/pg_seed_dry_run"
 	@echo "  test          Run full pytest suite"
 	@echo "  lint          Run ruff check"
+	@echo "  web-verify    Run Prisma validate/generate, tsc --noEmit, next lint, vitest, and next build"
 	@echo "  verify-m1     Run M1 ingest + lint + M1 tests only"
 	@echo "  verify-m2     Run M2 lineage + lint + M2 tests only"
 	@echo "  verify-m3     Run M3 rules + seed-dry-run + lint + M3 tests only"
-	@echo "  verify        Full ordered verification: check-node -> ingest -> lineage -> rules -> seed-dry-run -> lint -> test"
+	@echo "  verify-m4     Run check-node + web-verify (Prisma, tsc, eslint, vitest, next build)"
+	@echo "  verify        Full ordered verification: check-node -> ingest -> lineage -> rules -> seed-dry-run -> lint -> test -> web-verify"
 
 setup:
 	python3 -m venv .venv
@@ -84,6 +86,14 @@ lint:
 test:
 	$(PYTEST)
 
+web-verify:
+	DATABASE_URL="$${DATABASE_URL:-postgresql://verify:verify@localhost:5432/appalti_review_verify}" npx prisma validate
+	DATABASE_URL="$${DATABASE_URL:-postgresql://verify:verify@localhost:5432/appalti_review_verify}" npx prisma generate
+	npm run typecheck
+	npm run lint
+	npm test
+	DATABASE_URL="$${DATABASE_URL:-postgresql://verify:verify@localhost:5432/appalti_review_verify}" npm run build
+
 verify-m1: ingest-march ingest-2024 lint
 	$(PYTEST) tests/test_pii.py tests/test_ingest_synthetic.py tests/test_snapshot_integration.py
 
@@ -93,4 +103,6 @@ verify-m2: lineage lint
 verify-m3: rules-march rules-2024 seed-dry-run lint
 	$(PYTEST) tests/test_rules.py
 
-verify: check-node ingest-march ingest-2024 lineage rules-march rules-2024 seed-dry-run lint test
+verify-m4: check-node web-verify
+
+verify: check-node ingest-march ingest-2024 lineage rules-march rules-2024 seed-dry-run lint test web-verify

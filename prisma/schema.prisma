@@ -1,0 +1,201 @@
+// Prisma schema for Appalti Review (Next.js + Neon Postgres)
+//
+// Analytic tables (`triage_tenders`, `flag_events`, `buyer_d1_patterns`,
+// `buyer_supplier_patterns`, `tender_winners`, `tender_variants`, `metadata_artifacts`)
+// mirror `pipeline/seed_postgres.py` (`POSTGRES_ANALYTIC_DDL`) exactly and are refreshed
+// strictly offline from PII-masked Lombardia 2024 snapshots.
+//
+// Transactional tables (`review_cases`, `review_events`) store gated analyst triage
+// dispositions and an append-only audit log; `seed_postgres.py` never truncates them.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ReviewStatus {
+  NEW
+  UNDER_REVIEW
+  DISMISSED_BENIGN
+  REQUEST_DOCS
+  ESCALATE_AUDIT
+}
+
+model TriageTender {
+  cig                        String    @id
+  sourceMonth                String    @map("source_month")
+  procBucket                 String    @map("proc_bucket")
+  tipoSceltaContraente       String    @map("tipo_scelta_contraente")
+  oggettoPrincipaleContratto String    @map("oggetto_principale_contratto")
+  oggettoLotto               String    @map("oggetto_lotto")
+  codCpv                     String    @map("cod_cpv")
+  cpvDivision                String    @map("cpv_division")
+  cpvGroup                   String    @map("cpv_group")
+  importoComplessivoGara     Float?    @map("importo_complessivo_gara")
+  importoLotto               Float?    @map("importo_lotto")
+  importoAggiudicazione      Float?    @map("importo_aggiudicazione")
+  effectiveValue             Float     @map("effective_value")
+  dataPubblicazione          DateTime? @map("data_pubblicazione") @db.Date
+  dataScadenzaOfferta        DateTime? @map("data_scadenza_offerta") @db.Date
+  windowDays                 Int?      @map("window_days")
+  dataAggiudicazioneDefinitiva DateTime? @map("data_aggiudicazione_definitiva") @db.Date
+  buyerKey                   String    @map("buyer_key")
+  buyerName                  String    @map("buyer_name")
+  winnerCount                Int?      @map("winner_count")
+  primarySupplierKey         String?   @map("primary_supplier_key")
+  primarySupplierName        String?   @map("primary_supplier_name")
+  hasNaturalPersonWinner     Boolean   @map("has_natural_person_winner")
+  isPnrrPnc                  Boolean   @map("is_pnrr_pnc")
+  cupCount                   Int       @map("cup_count")
+  hasSingleOfferAttr         Boolean   @map("has_single_offer_attr")
+  c1ProvenanceBadge          String    @map("c1_provenance_badge")
+  c1StructuralTag            String    @map("c1_structural_tag")
+  hasFalseSingleBidConflict  Boolean   @map("has_false_single_bid_conflict")
+  isNearCapAttr              Boolean   @map("is_near_cap_attr")
+  hasRepeatSupplierAttr      Boolean   @map("has_repeat_supplier_attr")
+  c3Below30dTier             String    @map("c3_below_30d_tier")
+  variantCount               Int       @map("variant_count")
+  cigFlagCount               Int       @map("cig_flag_count")
+  pairBuyerFlagCount         Int       @map("pair_buyer_flag_count")
+  secondaryFlagCount         Int       @map("secondary_flag_count")
+  c1CooccurrenceCount        Int       @map("c1_cooccurrence_count")
+  totalTriageSignals         Int       @map("total_triage_signals")
+  uiRuleIdsJson              Json      @map("ui_rule_ids_json")
+
+  @@index([totalTriageSignals(sort: Desc), secondaryFlagCount(sort: Desc), effectiveValue(sort: Desc), cig(sort: Asc)], map: "idx_triage_queue_rank")
+  @@index([procBucket], map: "idx_triage_bucket")
+  @@index([buyerKey], map: "idx_triage_buyer")
+  @@map("triage_tenders")
+}
+
+model FlagEvent {
+  cig               String
+  ruleId            String  @map("rule_id")
+  ruleScope         String  @map("rule_scope")
+  uiRole            String  @map("ui_role")
+  showInUi          Boolean @map("show_in_ui")
+  statutoryRef      String  @map("statutory_ref")
+  evidenceJson      Json    @map("evidence_json")
+  benignExplanation String  @map("benign_explanation")
+
+  @@id([cig, ruleId])
+  @@index([ruleId], map: "idx_flag_events_rule")
+  @@map("flag_events")
+}
+
+model BuyerD1Pattern {
+  buyerKey               String  @id @map("buyer_key")
+  buyerName              String  @map("buyer_name")
+  standaloneAwards       Int     @map("standalone_awards")
+  nearCap90Count         Int     @map("near_cap_90_count")
+  nearCap95Count         Int     @map("near_cap_95_count")
+  overCapCount           Int     @map("over_cap_count")
+  totalStandaloneValue   Float   @map("total_standalone_value")
+  nearCapValue           Float   @map("near_cap_value")
+  nearCapShare           Float   @map("near_cap_share")
+  ratioVsRegionalBase    Float?  @map("ratio_vs_regional_base")
+  isBuyerBunchingFlagged Boolean @map("is_buyer_bunching_flagged")
+
+  @@map("buyer_d1_patterns")
+}
+
+model BuyerSupplierPattern {
+  patternFamily           String  @map("pattern_family")
+  patternType             String  @map("pattern_type")
+  buyerKey                String  @map("buyer_key")
+  buyerName               String  @map("buyer_name")
+  supplierKey             String  @map("supplier_key")
+  supplierName            String  @map("supplier_name")
+  supplierIsNaturalPerson Boolean @map("supplier_is_natural_person")
+  detailBucket            String  @map("detail_bucket")
+  cigCount                Int     @map("cig_count")
+  metricCount             Int     @map("metric_count")
+  consecutiveCigCount     Int?    @map("consecutive_cig_count")
+  isFlagged               Boolean @map("is_flagged")
+  totalValue              Float   @map("total_value")
+  spendShare              Float?  @map("spend_share")
+  cigsJson                Json    @map("cigs_json")
+  flaggedCigsJson         Json    @map("flagged_cigs_json")
+
+  @@id([patternFamily, patternType, buyerKey, supplierKey, detailBucket])
+  @@map("buyer_supplier_patterns")
+}
+
+model TenderWinner {
+  id              Int     @id @default(autoincrement())
+  cig             String
+  idAggiudicazione String @map("id_aggiudicazione")
+  supplierKey     String  @map("supplier_key")
+  supplierCfClass String  @map("supplier_cf_class")
+  isNaturalPerson Boolean @map("is_natural_person")
+  supplierName    String  @map("supplier_name")
+  ruolo           String
+  tipoSoggetto    String  @map("tipo_soggetto")
+
+  @@index([cig], map: "idx_winners_cig")
+  @@map("tender_winners")
+}
+
+model TenderVariant {
+  id                       Int       @id @default(autoincrement())
+  cig                      String
+  idAggiudicazione         String    @map("id_aggiudicazione")
+  variantKey               String    @map("variant_key")
+  codMotivoVariante        String    @map("cod_motivo_variante")
+  motivoVariante           String    @map("motivo_variante")
+  dataApprovazioneVariante DateTime? @map("data_approvazione_variante") @db.Date
+  dataAttoAggiuntivo       DateTime? @map("data_atto_aggiuntivo") @db.Date
+
+  @@index([cig], map: "idx_variants_cig")
+  @@map("tender_variants")
+}
+
+model MetadataArtifact {
+  artifactKey String   @id @map("artifact_key")
+  payloadJson Json     @map("payload_json")
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@map("metadata_artifacts")
+}
+
+model ReviewCase {
+  id               String        @id @default(cuid())
+  cig              String
+  scopeKey         String        @default("official") @map("scope_key")
+  status           ReviewStatus  @default(NEW)
+  reasonCode       String?       @map("reason_code")
+  benignChecksJson Json          @default("[]") @map("benign_checks_json")
+  notes            String        @default("")
+  actorLabel       String        @map("actor_label")
+  createdAt        DateTime      @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime      @updatedAt @map("updated_at") @db.Timestamptz
+  events           ReviewEvent[]
+
+  @@unique([cig, scopeKey])
+  @@index([scopeKey, status])
+  @@index([cig])
+  @@map("review_cases")
+}
+
+model ReviewEvent {
+  id               String        @id @default(cuid())
+  reviewCaseId     String        @map("review_case_id")
+  reviewCase       ReviewCase    @relation(fields: [reviewCaseId], references: [id], onDelete: Restrict)
+  cig              String
+  scopeKey         String        @map("scope_key")
+  fromStatus       ReviewStatus? @map("from_status")
+  toStatus         ReviewStatus  @map("to_status")
+  reasonCode       String?       @map("reason_code")
+  benignChecksJson Json          @default("[]") @map("benign_checks_json")
+  notes            String        @default("")
+  actorMode        String        @map("actor_mode")
+  actorLabel       String        @map("actor_label")
+  createdAt        DateTime      @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([cig, scopeKey, createdAt])
+  @@map("review_events")
+}

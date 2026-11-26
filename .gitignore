@@ -4,6 +4,8 @@
 # Raw data, built databases, and secrets (NEVER commit)
 data/
 *.csv
+!src/app/api/export.csv/
+!src/app/api/export.csv/**
 *.tsv
 *.zip
 *.parquet
@@ -13,6 +15,7 @@ data/
 *.db
 .env
 .env.*
+!.env.example
 *hmac*salt*
 *.key
 
@@ -27,6 +30,8 @@ __pycache__/
 # Next.js / Node runtime
 node_modules/
 .next/
+next-env.d.ts
+*.tsbuildinfo
 out/
 .vercel/
 .DS_Store

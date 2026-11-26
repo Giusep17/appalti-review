@@ -206,6 +206,7 @@ CREATE TABLE IF NOT EXISTS buyer_supplier_patterns (
 );
 
 CREATE TABLE IF NOT EXISTS tender_winners (
+    id SERIAL PRIMARY KEY,
     cig TEXT NOT NULL,
     id_aggiudicazione TEXT NOT NULL,
     supplier_key TEXT NOT NULL,
@@ -217,6 +218,7 @@ CREATE TABLE IF NOT EXISTS tender_winners (
 );
 
 CREATE TABLE IF NOT EXISTS tender_variants (
+    id SERIAL PRIMARY KEY,
     cig TEXT NOT NULL,
     id_aggiudicazione TEXT NOT NULL,
     variant_key TEXT NOT NULL,
@@ -340,7 +342,7 @@ def seed_postgres(
 
             # Truncate ONLY analytic tables; never touch review_cases / review_events
             for tbl_name, _ in reversed(SEED_TABLE_SPECS):
-                cur.execute(f"TRUNCATE TABLE {tbl_name}")
+                cur.execute(f"TRUNCATE TABLE {tbl_name} RESTART IDENTITY")
 
             for tbl_name, query in SEED_TABLE_SPECS:
                 res = duck.execute(query)
