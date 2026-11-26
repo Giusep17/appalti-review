@@ -351,7 +351,9 @@ export function TriageQueueView({
             )}
           </div>
           <div className="font-mono tabular-nums text-slate-600">
-            {data ? `${formatInt(data.total)} matched tenders` : "Loading…"}
+            {data
+              ? `${formatInt(data.total)} matched ${data.total === 1 ? "tender" : "tenders"}`
+              : "Loading…"}
           </div>
         </div>
       </section>
@@ -473,9 +475,16 @@ function QueueRow({
       {/* CIG & Tender */}
       <td className="max-w-md px-3.5 py-3 align-top">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="font-mono text-xs font-semibold text-slate-900 underline decoration-slate-300 underline-offset-2">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelect();
+            }}
+            className="font-mono text-xs font-semibold text-slate-900 underline decoration-slate-300 underline-offset-2 hover:text-slate-700"
+          >
             {item.cig}
-          </span>
+          </button>
           <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
             {item.procBucket}
           </span>

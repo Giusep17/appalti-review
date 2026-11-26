@@ -54,7 +54,7 @@ export function TenderEvidenceDrawer({
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [submitOk, setSubmitOk] = useState<string | null>(null);
+  const [submitOk, setSubmitOk] = useState<{ cig: string; text: string } | null>(null);
 
   const requestKey = cig ? `${cig}|${session.mode}|${localReload}` : "";
   const loading = Boolean(cig) && loadedKey !== requestKey;
@@ -155,7 +155,7 @@ export function TenderEvidenceDrawer({
         setSubmitError(issueMsg || json.message || `Error ${res.status}`);
         return;
       }
-      setSubmitOk(`Recorded transition → ${toStatus}`);
+      setSubmitOk({ cig: detail.tender.cig, text: `Recorded transition → ${toStatus}` });
       setLocalReload((n) => n + 1);
       onReviewSaved();
     } catch {
@@ -648,9 +648,9 @@ export function TenderEvidenceDrawer({
                         {submitError}
                       </div>
                     )}
-                    {submitOk && (
+                    {submitOk && submitOk.cig === tender.cig && (
                       <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
-                        {submitOk}
+                        {submitOk.text}
                       </div>
                     )}
 

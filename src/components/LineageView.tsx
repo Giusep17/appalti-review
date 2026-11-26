@@ -188,7 +188,7 @@ export function LineageView() {
             <div className="mt-2 rounded border border-rose-200 bg-rose-50 p-2 text-[11px] text-rose-900">
               <div className="font-mono font-semibold">
                 {String(mismatch.guard_status ?? "REJECTED")}:{" "}
-                {String(mismatch.resource ?? "20250101-partecipanti_csv.csv")}
+                {String(mismatch.tested_delta ?? "20250101-partecipanti_csv.csv")}
               </div>
               <div className="mt-0.5">
                 Log parent <span className="font-mono">{String(mismatch.delta_parent_base_date ?? "12-02-2024")}</span>{" "}
@@ -248,8 +248,8 @@ export function LineageView() {
               <div className="rounded border border-slate-200 bg-white px-2 py-1">
                 <dt className="font-sans text-[10px] text-slate-500">Nov Supersets / Subsets</dt>
                 <dd className="font-semibold text-slate-900">
-                  {formatInt(Number(octVsNov.nov_superset ?? 0))} /{" "}
-                  {formatInt(Number(octVsNov.nov_subset ?? 0))}
+                  {formatInt(Number(octVsNov.newer_superset ?? 0))} /{" "}
+                  {formatInt(Number(octVsNov.newer_subset ?? 0))}
                 </dd>
               </div>
               <div className="rounded border border-slate-200 bg-white px-2 py-1">
@@ -261,8 +261,15 @@ export function LineageView() {
               </div>
             </dl>
             <p className="mt-1.5 text-[11px] text-slate-500">
-              99.82% match proves deduplication is required, not replace-vs-union semantics (ANAC
-              publishes no op-type column).
+              99.82% match proves deduplication is required, not replace-vs-union semantics (
+              <span className="font-mono">
+                {formatInt(Number(octVsNov.replace_by_cig_assumed_pairs_on_shared ?? 0))}
+              </span>{" "}
+              replace vs{" "}
+              <span className="font-mono">
+                {formatInt(Number(octVsNov.union_dedup_pairs_on_shared ?? 0))}
+              </span>{" "}
+              union pairs on shared CIGs).
             </p>
           </div>
         </div>
