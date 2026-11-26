@@ -1,0 +1,32 @@
+# Local private notes (named firm examples, audit scratch)
+.local/
+
+# Raw data, built databases, and secrets (NEVER commit)
+data/
+*.csv
+*.tsv
+*.zip
+*.parquet
+*.duckdb
+*.duckdb.wal
+*.sqlite
+*.db
+.env
+.env.*
+*hmac*salt*
+*.key
+
+# Python offline toolchain
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Next.js / Node runtime
+node_modules/
+.next/
+out/
+.vercel/
+.DS_Store
