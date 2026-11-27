@@ -103,7 +103,7 @@ export function BuyerPatternsView({
                 tab === "d2" ? "bg-white text-slate-900 shadow-2xs" : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              D2 · Art. 49 Consecutive Rotation
+              D2 · Art. 49 Rotation (&gt; 30d)
             </button>
             <button
               type="button"
@@ -137,13 +137,16 @@ export function BuyerPatternsView({
 
         {tab === "d2" && (
           <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
-            <strong>Art. 49 consecutive direct-award rotation:</strong> All standalone direct awards
-            (including <span className="font-mono">&lt; €5,000</span>) are ordered chronologically
-            within buyer × category (3-digit CPV group for D2-A; contract type for D2-B{" "}
-            <span className="font-mono">CPV_UNAVAILABLE</span>). Only{" "}
-            <span className="font-mono">&gt;= €5,000</span> awards whose immediately preceding
-            distinct <span className="font-mono">numero_gara</span> went to the same supplier are
-            flagged; non-consecutive annual repeats are shown only as context attributes.
+            <strong>D2-ROTATION (Art. 49 outgoing-contractor succession):</strong> All standalone
+            direct awards (including <span className="font-mono">&lt; €5,000</span>) are ordered
+            chronologically within buyer × category (3-digit CPV group for D2-A; contract type for
+            D2-B <span className="font-mono">CPV_UNAVAILABLE</span>). A{" "}
+            <span className="font-mono">&gt;= €5,000</span> award is flagged when the immediately
+            preceding distinct <span className="font-mono">numero_gara</span> went to the same
+            supplier <span className="font-mono">&gt; 30 days</span> earlier. Same-supplier repeats
+            within <span className="font-mono">≤ 7 days</span> are scored separately as{" "}
+            <strong>D2-SPLIT</strong> (summed value vs the Art. 50 cap, in the queue); 8–30 day
+            transitions are neutral attributes.
           </div>
         )}
 
@@ -200,7 +203,7 @@ export function BuyerPatternsView({
                 />
                 {tab === "d1"
                   ? "Flagged D1 buyers only (>=10% & >=2 near-cap)"
-                  : "Consecutive Art. 49 flagged pairs only"}
+                  : "D2-ROTATION (> 30d) flagged pairs only"}
               </label>
             )}
 
@@ -455,11 +458,11 @@ function PairTable({
                   >
                     {p.patternType === "D2A_VERIFIED_CPV"
                       ? p.isFlagged
-                        ? "D2-A Consecutive"
+                        ? "D2-A Rotation >30d"
                         : "D2-A Repeat Attr"
                       : p.patternType === "D2B_CPV_UNAVAILABLE"
                         ? p.isFlagged
-                          ? "D2-B CPV_UNAVAILABLE"
+                          ? "D2-B Rotation >30d"
                           : "D2-B Repeat Attr"
                         : "D3 Concentration"}
                   </span>
@@ -474,7 +477,7 @@ function PairTable({
                   {tab === "d2" ? (
                     <>
                       <div className="font-semibold text-slate-900">
-                        {formatInt(p.consecutiveCigCount ?? 0)} consec
+                        {formatInt(p.consecutiveCigCount ?? 0)} rotation
                       </div>
                       <div className="text-[10px] text-slate-500">
                         {formatInt(p.cigCount)} CIGs / {formatInt(p.metricCount)} gare

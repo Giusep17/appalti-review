@@ -45,6 +45,7 @@ export const BENIGN_CHECK_IDS = [
   "D2_ART49_C4_DEROGATION_DOCUMENTED",
   "D2_ART49_C3_VALUE_BAND_OR_SUBCATEGORY",
   "D2_CPV_99999999_UNRELATED_OBJECT",
+  "D2_SPLIT_DISTINCT_NEEDS_DOCUMENTED",
   "D3_SMALL_BUYER_ESSENTIAL_VENDOR",
   "E1_UNFORESEEN_SITE_OR_ART60_REVISION",
 ] as const;
@@ -71,6 +72,8 @@ export const BENIGN_CHECK_LABELS: Record<BenignCheckId, string> = {
     "D2: Distinct Art. 49 c.3 buyer value band or distinct sub-category within 3-digit CPV group",
   D2_CPV_99999999_UNRELATED_OBJECT:
     "D2-B: Placeholder CPV 99999999 inspected — tender object texts cover unrelated categories",
+  D2_SPLIT_DISTINCT_NEEDS_DOCUMENTED:
+    "D2-SPLIT: Concurrent awards cover distinct, separately foreseeable needs (sites, lots, emergencies)",
   D3_SMALL_BUYER_ESSENTIAL_VENDOR:
     "D3: Low-volume buyer where a single essential IT/energy/maintenance contract dominates spend",
   E1_UNFORESEEN_SITE_OR_ART60_REVISION:
@@ -102,6 +105,7 @@ export const REASON_CODES_BY_STATUS = {
     "COOCCURRING_SHORT_WINDOW_SINGLE_OFFER",
     "BELOW_15D_MINIMUM_WINDOW",
     "REPEATED_CONSECUTIVE_ART49_PATTERN",
+    "CONCURRENT_SPLIT_AT_ART50_CAP",
     "BUYER_ART50_THRESHOLD_BUNCHING",
     "HIGH_DIRECT_SUPPLIER_CONCENTRATION",
     "MULTIPLE_CONVERGING_INDICATORS",
@@ -143,12 +147,15 @@ export const REASON_CODE_LABELS: Record<ReasonCode, string> = {
   BELOW_15D_MINIMUM_WINDOW:
     "Escalate: above-EU open/restricted window below even the 15-day reduced minimum",
   REPEATED_CONSECUTIVE_ART49_PATTERN:
-    "Escalate: repeated consecutive Art. 49 direct re-awards in same 3-digit CPV group",
+    "Escalate: outgoing contractor re-awarded > 30 days later in same 3-digit CPV group (Art. 49)",
+  CONCURRENT_SPLIT_AT_ART50_CAP:
+    "Escalate: concurrent awards to one supplier (<= 7 days) summing to the Art. 50 cap (Art. 14 split)",
   BUYER_ART50_THRESHOLD_BUNCHING:
     "Escalate: buyer-level Art. 50 near-cap bunching materially above 2.85% regional base rate",
   HIGH_DIRECT_SUPPLIER_CONCENTRATION:
     "Escalate: high direct-award spend concentration (>=50%) on single supplier",
-  MULTIPLE_CONVERGING_INDICATORS: "Escalate: multiple independent integrity indicators converge",
+  MULTIPLE_CONVERGING_INDICATORS:
+    "Escalate: indicators from two or more distinct indicator families converge (same-pair D2/D3 counts once)",
 };
 
 export const CigSchema = z
@@ -253,6 +260,8 @@ export const QueueQuerySchema = z
     d2Status: z
       .enum([
         "CONSECUTIVE_FLAGGED",
+        "SAME_SUPPLIER_LE7D",
+        "SAME_SUPPLIER_8_30D",
         "ROTATED_DIFFERENT_SUPPLIER",
         "NOT_EVALUABLE",
         "EXEMPT_LT_5K",

@@ -255,8 +255,11 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
         andClauses.push({ uiRuleIdsJson: { array_contains: ["D1_BUYER_BUNCHING"] } });
         break;
       case "D2_CONSECUTIVE":
+        // D2-SPLIT (<= 7d, summed at the Art. 50 cap) and D2-ROTATION (> 30d) flags
         andClauses.push({
           OR: [
+            { uiRuleIdsJson: { array_contains: ["D2A_SPLIT_VERIFIED_CPV"] } },
+            { uiRuleIdsJson: { array_contains: ["D2B_SPLIT_CPV_UNAVAILABLE"] } },
             { uiRuleIdsJson: { array_contains: ["D2A_ROTATION_VERIFIED_CPV"] } },
             { uiRuleIdsJson: { array_contains: ["D2B_REPEAT_CPV_UNAVAILABLE"] } },
           ],
@@ -268,7 +271,8 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
         });
         break;
       case "E1_VARIANTS":
-        andClauses.push({ variantCount: { gt: 0 } });
+        // Only multi-variant contracts are an execution cue; single variants are attributes
+        andClauses.push({ variantCount: { gte: 2 } });
         break;
       case "ALL":
         break;

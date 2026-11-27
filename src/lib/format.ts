@@ -47,19 +47,47 @@ export const RULE_DISPLAY: Record<string, BadgeSpec> = {
     description:
       "Buyer shows repeated standalone direct awards at 90–100% of Art. 50 caps materially above the 2.85% regional base rate.",
   },
-  D2A_ROTATION_VERIFIED_CPV: {
-    label: "D2-A Consecutive Art. 49 (CPV3)",
-    shortLabel: "D2-A Consec",
+  D2A_SPLIT_VERIFIED_CPV: {
+    label: "D2-SPLIT Concurrent Awards at Cap (CPV3)",
+    shortLabel: "D2-SPLIT",
     tone: "rose",
     description:
-      "Consecutive standalone direct award >= EUR 5,000 to the same supplier in the same 3-digit CPV group (distinct numero_gara).",
+      "Art. 14 splitting cue: same buyer, supplier and 3-digit CPV group within 7 days; every award is below the Art. 50 direct-award cap but their summed value reaches it. Scored once on the largest award.",
   },
-  D2B_REPEAT_CPV_UNAVAILABLE: {
-    label: "D2-B Consecutive (CPV Unavailable)",
-    shortLabel: "D2-B CPV?",
+  D2B_SPLIT_CPV_UNAVAILABLE: {
+    label: "D2-SPLIT at Cap (CPV Unavailable)",
+    shortLabel: "D2-SPLIT CPV?",
     tone: "amber",
     description:
-      "Consecutive direct award >= EUR 5,000 under placeholder CPV 99999999 (grouped by contract type; inspect object text).",
+      "Same concurrent-awards-at-cap pattern under placeholder CPV 99999999 (grouped by contract type; secondary until object text confirms one need).",
+  },
+  D2_SPLIT_CLUSTER_REF: {
+    label: "D2-SPLIT Cluster Link",
+    shortLabel: "Split Ref",
+    tone: "slate",
+    description:
+      "Sibling award of a D2-SPLIT cluster that is scored once on its largest award (no extra queue signal).",
+  },
+  D2A_ROTATION_VERIFIED_CPV: {
+    label: "D2-ROTATION Art. 49 Succession (CPV3)",
+    shortLabel: "D2-ROTATION",
+    tone: "rose",
+    description:
+      "Outgoing contractor re-awarded a standalone direct award >= EUR 5,000 more than 30 days after its previous award in the same 3-digit CPV group (distinct numero_gara).",
+  },
+  D2B_REPEAT_CPV_UNAVAILABLE: {
+    label: "D2-ROTATION (CPV Unavailable)",
+    shortLabel: "D2-ROT CPV?",
+    tone: "amber",
+    description:
+      "Outgoing contractor re-awarded > 30 days later under placeholder CPV 99999999 (grouped by contract type; inspect object text).",
+  },
+  D2_SHORT_GAP_REPEAT_ATTR: {
+    label: "Same Supplier Within 30 Days",
+    shortLabel: "≤30d Repeat",
+    tone: "slate",
+    description:
+      "Same supplier re-awarded within 30 days: concurrent (≤ 7d) below the Art. 50 cap, or an 8–30 day transition. Context attribute only; never escalated.",
   },
   D2_REPEAT_SUPPLIER_ATTR: {
     label: "Repeat Supplier Attribute",
@@ -80,7 +108,14 @@ export const RULE_DISPLAY: Record<string, BadgeSpec> = {
     shortLabel: "C1 1-Offer",
     tone: "slate",
     description:
-      "Consortium-aware single offer received (48.7% Lombardia competitive base rate; only escalates when co-occurring with another primary indicator).",
+      "Consortium-aware single offer received (~47% Lombardia competitive base rate; only escalates when co-occurring with another primary indicator family). Withheld when ANAC sources conflict.",
+  },
+  C1_SOURCE_CONFLICT_UNRESOLVED: {
+    label: "Offer Count Unresolved (Source Conflict)",
+    shortLabel: "Offers ?",
+    tone: "slate",
+    description:
+      "partecipanti and numero_offerte_ammesse disagree on one vs several offers; the single-offer attribute is withheld until the award decree is checked.",
   },
   C1_SOURCE_CONFLICT_DISMISSAL: {
     label: "False Single-Bid Prevented",
@@ -94,7 +129,7 @@ export const RULE_DISPLAY: Record<string, BadgeSpec> = {
     shortLabel: "C3 Window",
     tone: "rose",
     description:
-      "Procedure-level open/restricted bidding window below the 30-day reference (tiered Strong / Moderate / Weak) or bottom procedure decile.",
+      "Procedure-level open/restricted bidding window below the 30-day reference. Primary when Strong (< 15d) or Moderate (15–24d) above the EU threshold without urgency; Weak (25–29d) and bottom-decile-only cues (within comparable above-EU strata) are secondary.",
   },
   C3_PROCEDURE_LOT_REF: {
     label: "C3 Procedure Lot Link",
@@ -104,11 +139,18 @@ export const RULE_DISPLAY: Record<string, BadgeSpec> = {
       "Sibling lot of a multi-lot procedure whose C3 window is scored once on its representative CIG.",
   },
   E1_POST_AWARD_VARIANT: {
-    label: "E1 Post-Award Variant",
-    shortLabel: "E1 Variant",
+    label: "E1 Multiple Post-Award Variants",
+    shortLabel: "E1 ≥2 Variants",
     tone: "indigo",
     description:
-      "One or more post-award contract modifications recorded under Art. 120 D.Lgs. 36/2023 (count & motivo only; no monetary overrun field in ANAC varianti).",
+      "Two or more post-award contract modifications under Art. 120 D.Lgs. 36/2023: secondary execution cue (count & motivo only; ANAC varianti carries no overrun amount).",
+  },
+  E1_SINGLE_VARIANT_ATTR: {
+    label: "E1 Single Variant (Attribute)",
+    shortLabel: "E1 1 Variant",
+    tone: "slate",
+    description:
+      "One post-award modification recorded. Common and usually routine (site conditions, Art. 60 price revision); context attribute only.",
   },
 };
 
@@ -152,9 +194,19 @@ export const D2_STATUS_DISPLAY: Record<
   { label: string; shortLabel: string; tone: BadgeSpec["tone"] }
 > = {
   CONSECUTIVE_FLAGGED: {
-    label: "Consecutive same-supplier award (Art. 49 check)",
-    shortLabel: "D2 Consecutive",
+    label: "D2-ROTATION: outgoing contractor re-awarded > 30 days later (Art. 49 check)",
+    shortLabel: "D2 Rotation >30d",
     tone: "rose",
+  },
+  SAME_SUPPLIER_LE7D: {
+    label: "Same supplier within 7 days (scored by D2-SPLIT against the Art. 50 cap)",
+    shortLabel: "D2 ≤7d Concurrent",
+    tone: "amber",
+  },
+  SAME_SUPPLIER_8_30D: {
+    label: "Same supplier 8–30 days later (neutral transition, not flagged)",
+    shortLabel: "D2 8–30d",
+    tone: "slate",
   },
   ROTATED_DIFFERENT_SUPPLIER: {
     label: "Rotated (prior 2024 award went to different supplier)",

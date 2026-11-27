@@ -1,10 +1,12 @@
 """M3 Deterministic Offline Red-Flag Rule Engine & Co-Occurrence Queue Builder.
 
-Evaluates all procedure-partitioned integrity indicators (`D1` buyer pattern, `D2-A/B`,
-`D3`, flipped consortium-aware `C1` attribute + `SINGLE_SOURCE`/`SOURCE_CONFLICT`,
-`C2` offline-only hidden from UI, `C3` Open/Restricted only, `E1` variants count/motivo)
-against a built PII-masked silver DuckDB snapshot, materializes gold tables inside the
-snapshot DB, and emits a PII-free `rule_summary.json`.
+Evaluates all procedure-partitioned integrity indicators (`D1` buyer pattern, `D2-SPLIT`
+(<= 7d, summed vs Art. 50 cap) and `D2-ROTATION` (> 30d) with an 8-30d neutral band, `D3`,
+flipped consortium-aware `C1` attribute (unresolved `SOURCE_CONFLICT` withheld), `C2`
+offline-only hidden from UI, `C3` Open/Restricted only (decile cue secondary and stratified
+within above-EU procedures), `E1` multi-variant secondary cue) against a built PII-masked
+silver DuckDB snapshot, scores the queue by distinct indicator families, materializes gold
+tables inside the snapshot DB, and emits a PII-free `rule_summary.json`.
 """
 
 from __future__ import annotations
@@ -37,6 +39,25 @@ ART50_CAP_LAVORI = 150_000.0
 ART50_CAP_SERV_FORN = 140_000.0
 ART49_ROTATION_EXEMPT_THRESHOLD = 5_000.0
 
+# D2 gap bands between consecutive same-supplier direct awards (same buyer + category):
+#   <= 7 days  -> concurrent: evaluated as D2-SPLIT (Art. 14 c.6 splitting cue, summed vs Art. 50 cap)
+#   8-30 days  -> neutral transition attribute (neither concurrent nor a true succession)
+#   > 30 days  -> D2-ROTATION (Art. 49 outgoing-contractor succession)
+D2_SPLIT_MAX_GAP_DAYS = 7
+# C3 decile cue needs a comparable stratum of at least this many above-EU procedures
+C3_DECILE_MIN_STRATUM = 20
+D2_ROTATION_MIN_GAP_DAYS = 31
+
+# Indicator families for co-occurrence scoring: rules in the same family share evidence
+# (e.g. D2 and D3 on one buyer-supplier pair) and count as ONE signal.
+RULE_FAMILIES: tuple[tuple[str, str], ...] = (
+    ("D1_BUYER_BUNCHING", "BUYER_THRESHOLD"),
+    ("D2A_SPLIT_VERIFIED_CPV", "BUYER_SUPPLIER_PAIR"),
+    ("D2A_ROTATION_VERIFIED_CPV", "BUYER_SUPPLIER_PAIR"),
+    ("D3_BUYER_SUPPLIER_CONCENTRATION", "BUYER_SUPPLIER_PAIR"),
+    ("C3_SHORT_WINDOW_OPEN_RESTRICTED", "PROCEDURE_TIMING"),
+)
+
 
 def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
     """Evaluate all M3 indicators on `silver_db`, write gold tables, return summary JSON."""
@@ -54,7 +75,9 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
         "gold_d2_sequence",
         "gold_d2_rotation_status",
         "gold_d2_consecutive_events",
+        "gold_d2_split_clusters",
         "gold_d2_pairs",
+        "gold_rule_families",
         "gold_d3_concentration",
         "gold_c1_offers",
         "gold_c2_exclusions",
@@ -164,7 +187,12 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
         GROUP BY buyer_key
     """)
 
-    # 2. D2-A / D2-B — Art. 49 Rotation (CONSECUTIVE direct awards, distinct numero_gara)
+    # 2. D2 — consecutive same-supplier DIRECT_STANDALONE awards (same buyer + category),
+    #    split by the gap to the previous award (see D2_* gap constants above):
+    #      D2-SPLIT    (<= 7d): Art. 14 c.6 splitting cue, cluster value summed vs the Art. 50 cap
+    #      transition  (8-30d): neutral attribute, never escalated
+    #      D2-ROTATION (> 30d): Art. 49 outgoing-contractor succession
+    #    Sequence construction (unchanged):
     #    - Order ALL DIRECT_STANDALONE awards (including < EUR 5,000!) chronologically by
     #      (buyer_key, category, gara_id), because Art. 49 c.6 exempts the small award itself,
     #      NOT the >= EUR 5,000 award that follows it (and a sub-EUR 5k award to supplier Y
@@ -248,6 +276,7 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             b.gara_id,
             b.award_date AS current_date,
             b.importo_lotto,
+            b.obj_contr,
             s.prev_cig,
             s.prev_gara_id,
             s.prev_date,
@@ -280,7 +309,13 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             prev_cig,
             prev_gara_id,
             prev_date,
-            days_since_previous
+            days_since_previous,
+            CASE
+                WHEN days_since_previous IS NULL THEN 'UNKNOWN_GAP'
+                WHEN days_since_previous <= {D2_SPLIT_MAX_GAP_DAYS} THEN 'LE_7D'
+                WHEN days_since_previous < {D2_ROTATION_MIN_GAP_DAYS} THEN 'D8_30'
+                ELSE 'GT_30D'
+            END AS gap_band
         FROM gold_d2_sequence
         WHERE importo_lotto >= {ART49_ROTATION_EXEMPT_THRESHOLD}
           AND is_same_as_previous = TRUE
@@ -293,7 +328,8 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
                 cig,
                 ANY_VALUE(d2_tier) AS d2_tier,
                 BOOL_OR(has_prior_2024_award) AS has_prior_2024_award,
-                BOOL_OR(is_same_as_previous) AS is_same_as_previous
+                BOOL_OR(is_same_as_previous) AS is_same_as_previous,
+                MAX(days_since_previous) FILTER (WHERE is_same_as_previous) AS same_supplier_gap_days
             FROM gold_d2_sequence
             GROUP BY cig
         )
@@ -308,13 +344,92 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
                     THEN 'EXEMPT_LT_5K'
                 WHEN s.cig IS NULL OR s.has_prior_2024_award = FALSE
                     THEN 'NOT_EVALUABLE'
+                WHEN s.is_same_as_previous = TRUE AND s.same_supplier_gap_days <= {D2_SPLIT_MAX_GAP_DAYS}
+                    THEN 'SAME_SUPPLIER_LE7D'
+                WHEN s.is_same_as_previous = TRUE AND s.same_supplier_gap_days < {D2_ROTATION_MIN_GAP_DAYS}
+                    THEN 'SAME_SUPPLIER_8_30D'
                 WHEN s.is_same_as_previous = TRUE
                     THEN 'CONSECUTIVE_FLAGGED'
                 ELSE 'ROTATED_DIFFERENT_SUPPLIER'
-            END AS d2_rotation_status
+            END AS d2_rotation_status,
+            s.same_supplier_gap_days
         FROM tenders t
         LEFT JOIN seq_cig s USING (cig)
         WHERE t.proc_bucket = 'DIRECT_STANDALONE'
+    """)
+
+    # D2-SPLIT clusters: chains of DIRECT_STANDALONE awards (ALL values, incl. < EUR 5k) from one
+    # buyer to one supplier in one category where each award is <= 7 days after the previous one.
+    # Flagged when >= 2 distinct numero_gara, every single award is below the Art. 50 cap, but
+    # the summed value reaches it (Art. 14 c.6: no artificial splitting to stay under thresholds).
+    # Scored ONCE per cluster on its largest award; siblings get a non-escalating reference.
+    con.execute(f"""
+        CREATE TABLE gold_d2_split_clusters AS
+        WITH base AS (
+            SELECT
+                d2_tier, buyer_key, supplier_key, group_bucket, cig, gara_id,
+                current_date AS award_date,
+                COALESCE(importo_lotto, 0.0) AS importo_lotto,
+                obj_contr,
+                MIN(buyer_name) AS buyer_name,
+                MIN(supplier_name) AS supplier_name,
+                BOOL_OR(supplier_is_natural_person) AS supplier_is_natural_person
+            FROM gold_d2_sequence
+            WHERE current_date IS NOT NULL
+            GROUP BY ALL
+        ),
+        ordered AS (
+            SELECT
+                *,
+                LAG(award_date) OVER (
+                    PARTITION BY d2_tier, buyer_key, supplier_key, group_bucket
+                    ORDER BY award_date ASC, cig ASC
+                ) AS prev_pair_date
+            FROM base
+        ),
+        marked AS (
+            SELECT
+                *,
+                SUM(CASE WHEN prev_pair_date IS NULL
+                          OR DATEDIFF('day', prev_pair_date, award_date) > {D2_SPLIT_MAX_GAP_DAYS}
+                         THEN 1 ELSE 0 END) OVER (
+                    PARTITION BY d2_tier, buyer_key, supplier_key, group_bucket
+                    ORDER BY award_date ASC, cig ASC
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                ) AS cluster_no
+            FROM ordered
+        ),
+        clusters AS (
+            SELECT
+                d2_tier,
+                buyer_key,
+                MIN(buyer_name) AS buyer_name,
+                supplier_key,
+                MIN(supplier_name) AS supplier_name,
+                BOOL_OR(supplier_is_natural_person) AS supplier_is_natural_person,
+                group_bucket,
+                cluster_no,
+                COUNT(DISTINCT cig) AS cig_count,
+                COUNT(DISTINCT gara_id) AS gara_count,
+                MIN(award_date) AS first_date,
+                MAX(award_date) AS last_date,
+                ROUND(SUM(importo_lotto), 2) AS summed_value,
+                MAX(importo_lotto) AS max_single_value,
+                CASE WHEN BOOL_AND(obj_contr = 'LAVORI') THEN {ART50_CAP_LAVORI}
+                     ELSE {ART50_CAP_SERV_FORN} END AS art50_cap,
+                FIRST(cig ORDER BY importo_lotto DESC, cig ASC) AS representative_cig,
+                LIST(cig ORDER BY award_date ASC, cig ASC) AS cigs
+            FROM marked
+            GROUP BY d2_tier, buyer_key, supplier_key, group_bucket, cluster_no
+        )
+        SELECT
+            *,
+            DATEDIFF('day', first_date, last_date) AS span_days,
+            ROUND(100.0 * summed_value / art50_cap, 1) AS summed_pct_of_cap,
+            (gara_count >= 2 AND summed_value >= art50_cap AND max_single_value < art50_cap)
+                AS is_split_flagged
+        FROM clusters
+        WHERE cig_count >= 2
     """)
 
     con.execute(f"""
@@ -368,6 +483,7 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
                 COUNT(DISTINCT cig) AS consecutive_cig_count,
                 LIST(DISTINCT cig ORDER BY cig) AS consecutive_cigs
             FROM gold_d2_consecutive_events
+            WHERE gap_band = 'GT_30D'
             GROUP BY d2_tier, buyer_key, supplier_key, group_bucket
         )
         SELECT
@@ -479,8 +595,11 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             p.part_cf_count,
             p.part_offer_count,
             p.part_secondary_member_count,
-            -- Primary source of truth: consortium-aware part_offer_count = 1 (fallback: n_amm = 1 if part NULL)
+            -- Primary source of truth: consortium-aware part_offer_count = 1 (fallback: n_amm = 1 if part NULL).
+            -- When part_offer_count = 1 is contradicted by numero_offerte_ammesse >= 2 the two ANAC
+            -- sources disagree (SOURCE_CONFLICT): unresolved, so NOT treated as a single offer.
             CASE
+                WHEN p.part_offer_count = 1 AND a.n_amm >= 2 THEN FALSE
                 WHEN p.part_offer_count = 1 THEN TRUE
                 WHEN p.part_offer_count IS NULL AND a.n_amm = 1 THEN TRUE
                 ELSE FALSE
@@ -639,14 +758,20 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             GROUP BY l.buyer_key, l.proc_gara_id, r.representative_cig
         ),
         deciles AS (
+            -- Stratified ONLY within comparable procedures: above-EU, no structured urgency /
+            -- acceleration excuse, same procedure type AND contract type. Below-EU procedures follow
+            -- different minimum terms and never receive a decile cue.
             SELECT
                 proc,
+                obj_contr,
                 PERCENTILE_CONT(0.10) WITHIN GROUP (ORDER BY window_days_min) AS p10_days,
                 PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY window_days_min) AS median_days,
                 COUNT(*) AS positive_proc_count
             FROM proc_agg
             WHERE window_days_min > 0
-            GROUP BY proc
+              AND is_above_eu = TRUE
+              AND has_valid_urgency_excuse = FALSE
+            GROUP BY proc, obj_contr
         ),
         scored AS (
             SELECT
@@ -679,18 +804,22 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
                 END AS below_30d_tier,
                 CASE
                     WHEN p.window_days_min > 0
+                     AND p.is_above_eu = TRUE
+                     AND p.has_valid_urgency_excuse = FALSE
                      AND d.p10_days IS NOT NULL
+                     AND d.positive_proc_count >= {C3_DECILE_MIN_STRATUM}
                      AND p.window_days_min <= d.p10_days
                     THEN TRUE ELSE FALSE
                 END AS is_c3_decile
             FROM proc_agg p
-            LEFT JOIN deciles d USING (proc)
+            LEFT JOIN deciles d USING (proc, obj_contr)
         )
         SELECT
             *,
             (below_30d_tier <> 'NONE') AS is_c3_below_30d,
             (below_30d_tier = 'STRONG') AS is_c3_under_15d,
-            (below_30d_tier IN ('STRONG', 'MODERATE') OR is_c3_decile) AS is_c3_primary,
+            -- Primary only on the statutory tiers; a decile-only hit is a SECONDARY cue
+            (below_30d_tier IN ('STRONG', 'MODERATE')) AS is_c3_primary,
             (below_30d_tier <> 'NONE' OR is_c3_decile) AS is_c3_flagged
         FROM scored
     """)
@@ -784,7 +913,7 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
         WHERE d.is_near_cap_90 = TRUE AND b.is_buyer_bunching_flagged = TRUE
     """)
 
-    # D2-A Verified CPV Consecutive Rotation (3-digit CPV group)
+    # D2-ROTATION, verified CPV (3-digit CPV group): same outgoing contractor re-awarded > 30 days later
     con.execute("""
         INSERT INTO gold_flag_events
         WITH ranked AS (
@@ -810,6 +939,7 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
              AND e.supplier_key = p.supplier_key
              AND e.group_bucket = p.group_bucket
             WHERE e.d2_tier = 'D2A_VERIFIED_CPV'
+              AND e.gap_band = 'GT_30D'
         )
         SELECT
             cig,
@@ -817,9 +947,10 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             'BUYER_SUPPLIER_PAIR' AS rule_scope,
             'PRIMARY_FLAG' AS ui_role,
             TRUE AS show_in_ui,
-            'Art. 49 D.Lgs. 36/2023 (consecutive direct award >= EUR 5,000, 3-digit CPV group, distinct numero_gara)' AS statutory_ref,
+            'Art. 49 D.Lgs. 36/2023 (D2-ROTATION: outgoing contractor re-awarded > 30 days after the previous direct award, >= EUR 5,000, 3-digit CPV group, distinct numero_gara)' AS statutory_ref,
             json_object(
                 'cpv_group', group_bucket,
+                'd2_variant', 'ROTATION_GT_30D',
                 'previous_cig', prev_cig,
                 'previous_date', CAST(prev_date AS VARCHAR),
                 'current_date', CAST(current_date AS VARCHAR),
@@ -834,7 +965,7 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
         WHERE rn = 1
     """)
 
-    # D2-B Placeholder CPV 99999999 Consecutive Direct Award (secondary, by oggetto_principale_contratto)
+    # D2-ROTATION, placeholder CPV 99999999 (secondary, by oggetto_principale_contratto), > 30 days
     con.execute("""
         INSERT INTO gold_flag_events
         WITH ranked AS (
@@ -860,6 +991,7 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
              AND e.supplier_key = p.supplier_key
              AND e.group_bucket = p.group_bucket
             WHERE e.d2_tier = 'D2B_CPV_UNAVAILABLE'
+              AND e.gap_band = 'GT_30D'
         )
         SELECT
             cig,
@@ -867,10 +999,11 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             'BUYER_SUPPLIER_PAIR' AS rule_scope,
             'SECONDARY_FLAG' AS ui_role,
             TRUE AS show_in_ui,
-            'Art. 49 D.Lgs. 36/2023 (consecutive direct award; CPV 99999999 placeholder, verify object text)' AS statutory_ref,
+            'Art. 49 D.Lgs. 36/2023 (D2-ROTATION > 30 days; CPV 99999999 placeholder, verify object text)' AS statutory_ref,
             json_object(
                 'oggetto_principale_contratto', group_bucket,
                 'cpv_badge', 'CPV_UNAVAILABLE',
+                'd2_variant', 'ROTATION_GT_30D',
                 'previous_cig', prev_cig,
                 'previous_date', CAST(prev_date AS VARCHAR),
                 'current_date', CAST(current_date AS VARCHAR),
@@ -883,6 +1016,128 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             'Because cod_cpv is placeholder 99999999, consecutive awards to the same vendor within the same broad contract type may cover unrelated categories; inspect tender object text before asserting rotation overlap.' AS benign_explanation
         FROM ranked
         WHERE rn = 1
+    """)
+
+    # D2-SPLIT (<= 7 days, summed value reaches the Art. 50 cap) on each flagged cluster's lead CIG.
+    # Verified CPV -> PRIMARY; placeholder CPV 99999999 -> SECONDARY (category overlap unproven).
+    con.execute("""
+        INSERT INTO gold_flag_events
+        WITH ranked AS (
+            SELECT
+                *,
+                ROW_NUMBER() OVER (
+                    PARTITION BY representative_cig
+                    ORDER BY summed_value DESC, supplier_key ASC
+                ) AS rn
+            FROM gold_d2_split_clusters
+            WHERE is_split_flagged = TRUE
+        )
+        SELECT
+            representative_cig AS cig,
+            CASE WHEN d2_tier = 'D2A_VERIFIED_CPV' THEN 'D2A_SPLIT_VERIFIED_CPV'
+                 ELSE 'D2B_SPLIT_CPV_UNAVAILABLE' END AS rule_id,
+            'BUYER_SUPPLIER_PAIR' AS rule_scope,
+            CASE WHEN d2_tier = 'D2A_VERIFIED_CPV' THEN 'PRIMARY_FLAG' ELSE 'SECONDARY_FLAG' END AS ui_role,
+            TRUE AS show_in_ui,
+            'Art. 14 c.6 & Art. 50 c.1 D.Lgs. 36/2023 (D2-SPLIT: same buyer, supplier and category within 7 days; each award below the direct-award cap, summed value at or above it)' AS statutory_ref,
+            json_object(
+                'd2_variant', 'SPLIT_LE_7D',
+                'cpv_tier', d2_tier,
+                'category_bucket', group_bucket,
+                'cluster_cigs', cigs,
+                'cluster_cig_count', cig_count,
+                'distinct_numero_gara', gara_count,
+                'first_date', CAST(first_date AS VARCHAR),
+                'last_date', CAST(last_date AS VARCHAR),
+                'span_days', span_days,
+                'summed_value', summed_value,
+                'max_single_value', max_single_value,
+                'art50_cap', art50_cap,
+                'summed_pct_of_cap', summed_pct_of_cap
+            )::VARCHAR AS evidence_json,
+            'Distinct lots or deliverables legitimately ordered in the same week (e.g. separate sites, emergency repairs, or a framework-like annual programme recorded as separate CIGs); verify whether the needs were foreseeable together when the first award was made.' AS benign_explanation
+        FROM ranked
+        WHERE rn = 1
+    """)
+
+    # D2-SPLIT sibling CIGs (non-lead awards of a flagged cluster): non-escalating reference
+    con.execute("""
+        INSERT INTO gold_flag_events
+        WITH expanded AS (
+            SELECT UNNEST(cigs) AS cig, representative_cig, cig_count, summed_value, art50_cap,
+                   summed_pct_of_cap, d2_tier, group_bucket
+            FROM gold_d2_split_clusters
+            WHERE is_split_flagged = TRUE
+        ),
+        ranked AS (
+            SELECT *, ROW_NUMBER() OVER (PARTITION BY cig ORDER BY summed_value DESC, representative_cig ASC) AS rn
+            FROM expanded
+            WHERE cig <> representative_cig
+        )
+        SELECT
+            r.cig,
+            'D2_SPLIT_CLUSTER_REF' AS rule_id,
+            'CIG_ATTRIBUTE' AS rule_scope,
+            'ATTRIBUTE' AS ui_role,
+            TRUE AS show_in_ui,
+            'Art. 14 c.6 D.Lgs. 36/2023 (sibling award of a D2-SPLIT cluster scored once on its largest award)' AS statutory_ref,
+            json_object(
+                'representative_cig', r.representative_cig,
+                'cluster_cig_count', r.cig_count,
+                'summed_value', r.summed_value,
+                'art50_cap', r.art50_cap,
+                'summed_pct_of_cap', r.summed_pct_of_cap,
+                'cpv_tier', r.d2_tier,
+                'category_bucket', r.group_bucket
+            )::VARCHAR AS evidence_json,
+            'This award is linked to the lead CIG of a concurrent cluster so one splitting pattern does not multiply queue alerts.' AS benign_explanation
+        FROM ranked r
+        ANTI JOIN (SELECT DISTINCT representative_cig AS cig FROM gold_d2_split_clusters WHERE is_split_flagged) lead
+          USING (cig)
+        WHERE r.rn = 1
+    """)
+
+    # D2 short-gap same-supplier repeats that are neither a flagged split nor a rotation:
+    # <= 7d below the cap, 8-30d transitions, or unknown gap. Neutral attribute (never escalated)
+    # so nothing in the consecutive sequence is silently dropped.
+    con.execute("""
+        INSERT INTO gold_flag_events
+        WITH split_cigs AS (
+            SELECT DISTINCT UNNEST(cigs) AS cig FROM gold_d2_split_clusters WHERE is_split_flagged
+        ),
+        rotation_cigs AS (
+            SELECT DISTINCT cig FROM gold_d2_consecutive_events WHERE gap_band = 'GT_30D'
+        ),
+        ranked AS (
+            SELECT
+                e.*,
+                ROW_NUMBER() OVER (
+                    PARTITION BY e.cig ORDER BY e.days_since_previous ASC NULLS LAST, e.supplier_key ASC
+                ) AS rn
+            FROM gold_d2_consecutive_events e
+            WHERE e.gap_band IN ('LE_7D', 'D8_30', 'UNKNOWN_GAP')
+        )
+        SELECT
+            r.cig,
+            'D2_SHORT_GAP_REPEAT_ATTR' AS rule_id,
+            'CIG_ATTRIBUTE' AS rule_scope,
+            'ATTRIBUTE' AS ui_role,
+            TRUE AS show_in_ui,
+            'Arts. 14 & 49 D.Lgs. 36/2023 context (same supplier re-awarded within 30 days; neither a D2-SPLIT at the cap nor a > 30-day D2-ROTATION)' AS statutory_ref,
+            json_object(
+                'gap_band', r.gap_band,
+                'days_since_previous', r.days_since_previous,
+                'previous_cig', r.prev_cig,
+                'previous_date', CAST(r.prev_date AS VARCHAR),
+                'current_date', CAST(r.current_date AS VARCHAR),
+                'cpv_tier', r.d2_tier,
+                'category_bucket', r.group_bucket
+            )::VARCHAR AS evidence_json,
+            'Repeat orders from the same supplier within a month usually reflect one ongoing need (follow-up works, consumables, extensions); concurrent repeats are scored by D2-SPLIT only when their summed value reaches the Art. 50 cap.' AS benign_explanation
+        FROM ranked r
+        ANTI JOIN split_cigs USING (cig)
+        ANTI JOIN rotation_cigs USING (cig)
+        WHERE r.rn = 1
     """)
 
     # D2 Repeat-Supplier Context Attribute (non-consecutive annual repeats >= 2 distinct numero_gara)
@@ -1011,6 +1266,28 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
         WHERE prevented_false_single_bid = TRUE
     """)
 
+    # C1 unresolved source conflict (partecipanti and numero_offerte_ammesse disagree on 1 vs >= 2
+    # offers): diagnostic only, never counted as single offer and never adds a co-occurrence bonus
+    con.execute("""
+        INSERT INTO gold_flag_events
+        SELECT
+            cig,
+            'C1_SOURCE_CONFLICT_UNRESOLVED' AS rule_id,
+            'DATA_QUALITY_DIAGNOSTIC' AS rule_scope,
+            'DIAGNOSTIC_BADGE' AS ui_role,
+            TRUE AS show_in_ui,
+            'ANAC PCP source cross-check (partecipanti vs numero_offerte_ammesse disagree)' AS statutory_ref,
+            json_object(
+                'part_offer_count', part_offer_count,
+                'part_cf_count', part_cf_count,
+                'numero_offerte_ammesse', n_amm,
+                'num_imprese_offerenti', n_off
+            )::VARCHAR AS evidence_json,
+            'The two ANAC sources disagree on whether one or several offers were admitted; the single-offer attribute is withheld until the award decree (verbale di gara) is checked.' AS benign_explanation
+        FROM gold_c1_offers
+        WHERE c1_badge = 'SOURCE_CONFLICT'
+    """)
+
     # C2 All-But-One Excluded (hidden in UI)
     con.execute("""
         INSERT INTO gold_flag_events
@@ -1057,6 +1334,7 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
                 'below_30d_tier', below_30d_tier,
                 'below_15d_minimum', is_c3_under_15d,
                 'at_or_below_p10_decile', is_c3_decile,
+                'decile_stratum', proc || ' / ' || obj_contr || ' / above-EU, no urgency',
                 'procedure_p10_days', ROUND(p10_days, 1)
             )::VARCHAR AS evidence_json,
             'Because the legal clock starts at TED transmission and ANAC data_pubblicazione can lag it (1-5 days), 25-29d windows are weak cues; 15-24d windows may reflect an Art. 71 c.2 Prior Indicative Notice or urgency outside structured PCP fields; <15d windows fall below even the reduced minimum and warrant dossier verification.' AS benign_explanation
@@ -1089,14 +1367,14 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
           AND is_representative_lot = FALSE
     """)
 
-    # E1 Post-Award Variants
+    # E1 Post-Award Variants: >= 2 variants -> SECONDARY execution cue; a single variant -> attribute
     con.execute("""
         INSERT INTO gold_flag_events
         SELECT
             cig,
-            'E1_POST_AWARD_VARIANT' AS rule_id,
-            'CIG_FLAG' AS rule_scope,
-            'PRIMARY_FLAG' AS ui_role,
+            CASE WHEN is_multi_variant THEN 'E1_POST_AWARD_VARIANT' ELSE 'E1_SINGLE_VARIANT_ATTR' END AS rule_id,
+            CASE WHEN is_multi_variant THEN 'EXECUTION_CUE' ELSE 'CIG_ATTRIBUTE' END AS rule_scope,
+            CASE WHEN is_multi_variant THEN 'SECONDARY_FLAG' ELSE 'ATTRIBUTE' END AS ui_role,
             TRUE AS show_in_ui,
             'Art. 120 D.Lgs. 36/2023 / Art. 106 D.Lgs. 50/2016 (count + motivo only; no amounts)' AS statutory_ref,
             json_object(
@@ -1111,28 +1389,39 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
     """)
 
     # 9. Deterministic Co-Occurrence Ranked Triage Queue (`gold_triage_queue`)
-    # Ordering: (1) total_triage_signals = primary cig_flags + primary pair_buyer_flags + cooccurring_c1_bonus
-    #           (2) secondary_flag_count (D2B consecutive placeholder CPV, C3 weak 25-29d below-30d reference)
+    # Ordering: (1) total_triage_signals = DISTINCT primary indicator families (see RULE_FAMILIES:
+    #               BUYER_THRESHOLD, BUYER_SUPPLIER_PAIR, PROCEDURE_TIMING) + corroborated C1 bonus.
+    #               D2 and D3 on the same buyer-supplier pair share evidence and count ONCE.
+    #           (2) secondary_flag_count (D2 placeholder-CPV split/rotation, C3 weak / decile-only,
+    #               E1 multi-variant execution cue)
     #           (3) effective_value DESC, cig ASC
+    con.execute("CREATE TABLE gold_rule_families (rule_id VARCHAR PRIMARY KEY, indicator_family VARCHAR)")
+    con.executemany("INSERT INTO gold_rule_families VALUES (?, ?)", list(RULE_FAMILIES))
     con.execute("""
         CREATE TABLE gold_triage_queue AS
         WITH flag_agg AS (
             SELECT
-                cig,
-                COUNT(DISTINCT rule_id) FILTER (
-                    WHERE rule_id IN ('C3_SHORT_WINDOW_OPEN_RESTRICTED', 'E1_POST_AWARD_VARIANT')
-                      AND ui_role = 'PRIMARY_FLAG'
+                f.cig,
+                COUNT(DISTINCT rf.indicator_family) FILTER (
+                    WHERE f.ui_role = 'PRIMARY_FLAG' AND rf.indicator_family = 'PROCEDURE_TIMING'
                 ) AS cig_flag_count,
-                COUNT(DISTINCT rule_id) FILTER (
-                    WHERE rule_id IN ('D1_BUYER_BUNCHING', 'D2A_ROTATION_VERIFIED_CPV', 'D3_BUYER_SUPPLIER_CONCENTRATION')
-                      AND ui_role = 'PRIMARY_FLAG'
+                COUNT(DISTINCT rf.indicator_family) FILTER (
+                    WHERE f.ui_role = 'PRIMARY_FLAG'
+                      AND rf.indicator_family IN ('BUYER_THRESHOLD', 'BUYER_SUPPLIER_PAIR')
                 ) AS pair_buyer_flag_count,
-                COUNT(DISTINCT rule_id) FILTER (
-                    WHERE ui_role = 'SECONDARY_FLAG'
+                COUNT(DISTINCT f.rule_id) FILTER (
+                    WHERE f.ui_role = 'SECONDARY_FLAG'
                 ) AS secondary_flag_count,
-                LIST(DISTINCT rule_id ORDER BY rule_id) FILTER (WHERE show_in_ui = TRUE) AS ui_rule_ids
-            FROM gold_flag_events
-            GROUP BY cig
+                COALESCE(
+                    LIST(DISTINCT rf.indicator_family ORDER BY rf.indicator_family) FILTER (
+                        WHERE f.ui_role = 'PRIMARY_FLAG' AND rf.indicator_family IS NOT NULL
+                    ),
+                    []
+                ) AS primary_families,
+                LIST(DISTINCT f.rule_id ORDER BY f.rule_id) FILTER (WHERE f.show_in_ui = TRUE) AS ui_rule_ids
+            FROM gold_flag_events f
+            LEFT JOIN gold_rule_families rf USING (rule_id)
+            GROUP BY f.cig
         ),
         repeat_cigs AS (
             SELECT DISTINCT UNNEST(cigs) AS cig FROM gold_d2_pairs
@@ -1195,7 +1484,8 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             COALESCE(f.cig_flag_count, 0) AS cig_flag_count,
             COALESCE(f.pair_buyer_flag_count, 0) AS pair_buyer_flag_count,
             COALESCE(f.secondary_flag_count, 0) AS secondary_flag_count,
-            -- C1 adds +1 ONLY when co-occurring with another primary CIG/pair flag AND not structurally explained
+            -- C1 adds +1 ONLY when co-occurring with another primary family AND not structurally explained
+            -- (c1_is_single_offer already excludes unresolved SOURCE_CONFLICT cases)
             CASE
                 WHEN COALESCE(c1.c1_is_single_offer, FALSE) = TRUE
                  AND COALESCE(c1.structural_tag, 'NONE') = 'NONE'
@@ -1212,6 +1502,7 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
                     THEN 1 ELSE 0
                   END
             ) AS total_triage_signals,
+            COALESCE(f.primary_families, []) AS primary_families,
             COALESCE(f.ui_rule_ids, []) AS ui_rule_ids
         FROM tenders t
         LEFT JOIN gold_award_rollup a USING (cig)
@@ -1264,10 +1555,13 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             d2_tier,
             COUNT(*) FILTER (WHERE d2_rotation_status = 'EXEMPT_LT_5K') AS exempt_lt_5k,
             COUNT(*) FILTER (WHERE d2_rotation_status <> 'EXEMPT_LT_5K') AS ge5k_total,
-            COUNT(*) FILTER (WHERE d2_rotation_status IN ('CONSECUTIVE_FLAGGED', 'ROTATED_DIFFERENT_SUPPLIER'))
+            COUNT(*) FILTER (WHERE d2_rotation_status NOT IN ('EXEMPT_LT_5K', 'NOT_EVALUABLE'))
                 AS evaluable_ge5k,
             COUNT(*) FILTER (WHERE d2_rotation_status = 'NOT_EVALUABLE') AS not_evaluable_ge5k,
-            COUNT(*) FILTER (WHERE d2_rotation_status = 'CONSECUTIVE_FLAGGED') AS consecutive_flagged
+            COUNT(*) FILTER (WHERE d2_rotation_status = 'CONSECUTIVE_FLAGGED') AS consecutive_flagged,
+            COUNT(*) FILTER (WHERE d2_rotation_status = 'SAME_SUPPLIER_LE7D') AS same_supplier_le7d,
+            COUNT(*) FILTER (WHERE d2_rotation_status = 'SAME_SUPPLIER_8_30D') AS same_supplier_8_30d,
+            COUNT(*) FILTER (WHERE d2_rotation_status = 'ROTATED_DIFFERENT_SUPPLIER') AS rotated
         FROM gold_d2_rotation_status
         GROUP BY d2_tier
     """).fetchall()
@@ -1278,6 +1572,9 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             "evaluable_ge5k": int(r[3]),
             "not_evaluable_ge5k": int(r[4]),
             "consecutive_flagged": int(r[5]),
+            "same_supplier_le7d": int(r[6]),
+            "same_supplier_8_30d": int(r[7]),
+            "rotated": int(r[8]),
         }
         for r in d2_status_rows
     }
@@ -1307,9 +1604,44 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
         con.execute("""
             SELECT d2_tier, COUNT(DISTINCT cig)
             FROM gold_d2_consecutive_events
+            WHERE gap_band = 'GT_30D'
             GROUP BY d2_tier
         """).fetchall()
     )
+    d2_gap_bands = {
+        (r[0], r[1]): int(r[2])
+        for r in con.execute("""
+            SELECT d2_tier, gap_band, COUNT(DISTINCT cig)
+            FROM gold_d2_consecutive_events
+            GROUP BY 1, 2
+        """).fetchall()
+    }
+    d2_split = {
+        r[0]: {
+            "clusters_ge2_cigs": int(r[1]),
+            "clusters_flagged": int(r[2]),
+            "flagged_lead_cigs": int(r[3]),
+            "cigs_in_flagged_clusters": int(r[4]),
+            "flagged_summed_value": float(r[5] or 0.0),
+        }
+        for r in con.execute("""
+            SELECT
+                d2_tier,
+                COUNT(*),
+                COUNT(*) FILTER (WHERE is_split_flagged),
+                COUNT(DISTINCT representative_cig) FILTER (WHERE is_split_flagged),
+                (SELECT COUNT(DISTINCT c) FROM (
+                    SELECT UNNEST(cigs) AS c FROM gold_d2_split_clusters x
+                    WHERE x.is_split_flagged AND x.d2_tier = o.d2_tier)),
+                ROUND(SUM(summed_value) FILTER (WHERE is_split_flagged), 2)
+            FROM gold_d2_split_clusters o
+            GROUP BY d2_tier
+        """).fetchall()
+    }
+    _empty_split = {
+        "clusters_ge2_cigs": 0, "clusters_flagged": 0, "flagged_lead_cigs": 0,
+        "cigs_in_flagged_clusters": 0, "flagged_summed_value": 0.0,
+    }
     # 2-digit division sensitivity check for D2-A (same all-awards sequence, >=5k on current award)
     d2a_2digit_consec_cigs = int(
         con.execute(f"""
@@ -1387,7 +1719,8 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             COUNT(*) FILTER (WHERE c1_is_single_offer AND structural_tag <> 'NONE') AS structural_total,
             COUNT(*) FILTER (WHERE c1_is_single_offer AND structural_tag = 'PROJECT_FINANCE_PROMOTER') AS struct_pf,
             COUNT(*) FILTER (WHERE c1_is_single_offer AND structural_tag = 'SOLE_SOURCE_EXCLUSIVITY') AS struct_excl,
-            COUNT(*) FILTER (WHERE c1_is_single_offer AND structural_tag = 'CONTINUITY_EXTENSION') AS struct_cont
+            COUNT(*) FILTER (WHERE c1_is_single_offer AND structural_tag = 'CONTINUITY_EXTENSION') AS struct_cont,
+            COUNT(*) FILTER (WHERE part_offer_count = 1 AND n_amm >= 2) AS part1_withheld_conflict
         FROM gold_c1_offers
     """).fetchone()
 
@@ -1416,9 +1749,19 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             COUNT(*) FILTER (WHERE below_30d_tier = 'WEAK') AS tier_weak_25_29_procs,
             COUNT(*) FILTER (WHERE is_c3_decile) AS decile_le_p10_procs,
             COUNT(*) FILTER (WHERE is_c3_primary) AS c3_primary_procs,
-            COUNT(*) FILTER (WHERE is_c3_flagged) AS c3_union_procs
+            COUNT(*) FILTER (WHERE is_c3_flagged) AS c3_union_procs,
+            COUNT(*) FILTER (WHERE is_c3_decile AND below_30d_tier = 'NONE') AS decile_only_secondary_procs,
+            COUNT(*) FILTER (WHERE is_c3_flagged AND NOT is_c3_primary) AS c3_secondary_procs
         FROM gold_c3_procedures
     """).fetchone()
+    c3_strata = con.execute("""
+        SELECT proc, obj_contr, ROUND(ANY_VALUE(p10_days), 1), ROUND(ANY_VALUE(median_days), 1),
+               COUNT(*) FILTER (WHERE window_days_min > 0 AND is_above_eu AND NOT has_valid_urgency_excuse),
+               COUNT(*) FILTER (WHERE is_c3_decile)
+        FROM gold_c3_procedures
+        WHERE p10_days IS NOT NULL
+        GROUP BY 1, 2 ORDER BY 1, 2
+    """).fetchall()
     c3_lot_stats = con.execute("""
         SELECT
             COUNT(*) AS total_lots,
@@ -1434,7 +1777,8 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
         SELECT proc, COUNT(*) AS tot_procs,
                COUNT(*) FILTER (WHERE is_above_eu) AS above_eu_procs,
                COUNT(*) FILTER (WHERE window_days_min > 0) AS pos_procs,
-               ROUND(ANY_VALUE(p10_days), 1) AS p10, ROUND(ANY_VALUE(median_days), 1) AS med,
+               COUNT(*) FILTER (WHERE is_c3_primary) AS primary_procs,
+               COUNT(*) FILTER (WHERE is_c3_flagged AND NOT is_c3_primary) AS secondary_procs,
                COUNT(*) FILTER (WHERE is_c3_below_30d) AS below_30d_procs,
                COUNT(*) FILTER (WHERE below_30d_tier = 'STRONG') AS tier_strong_lt15,
                COUNT(*) FILTER (WHERE below_30d_tier = 'MODERATE') AS tier_moderate_15_24,
@@ -1448,7 +1792,8 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
         SELECT
             COUNT(*) AS variant_cigs,
             COALESCE(SUM(variant_count), 0) AS total_variants,
-            COUNT(*) FILTER (WHERE is_multi_variant) AS multi_variant_cigs
+            COUNT(*) FILTER (WHERE is_multi_variant) AS multi_variant_cigs,
+            COUNT(*) FILTER (WHERE NOT is_multi_variant) AS single_variant_cigs
         FROM gold_e1_variants
     """).fetchone()
 
@@ -1463,9 +1808,26 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             COUNT(*) FILTER (WHERE c1_cooccurrence_count = 1) AS c1_cooccurring_with_flag,
             COUNT(*) FILTER (WHERE has_false_single_bid_conflict) AS false_single_bid_dismissals,
             COUNT(*) FILTER (WHERE has_repeat_supplier_attr) AS repeat_supplier_attr_cigs,
-            COUNT(*) FILTER (WHERE d2_rotation_status = 'NOT_EVALUABLE') AS d2_not_evaluable_cigs
+            COUNT(*) FILTER (WHERE d2_rotation_status = 'NOT_EVALUABLE') AS d2_not_evaluable_cigs,
+            COUNT(*) FILTER (WHERE total_triage_signals >= 1) AS any_primary_signal
         FROM gold_triage_queue
     """).fetchone()
+    family_counts = dict(
+        con.execute("""
+            SELECT fam, COUNT(*) FROM (SELECT UNNEST(primary_families) AS fam FROM gold_triage_queue)
+            GROUP BY 1 ORDER BY 1
+        """).fetchall()
+    )
+    collapsed_pair_cigs = int(
+        con.execute("""
+            SELECT COUNT(*) FROM (
+                SELECT cig FROM gold_flag_events
+                WHERE ui_role = 'PRIMARY_FLAG'
+                  AND rule_id IN ('D2A_SPLIT_VERIFIED_CPV', 'D2A_ROTATION_VERIFIED_CPV', 'D3_BUYER_SUPPLIER_CONCENTRATION')
+                GROUP BY cig HAVING COUNT(DISTINCT rule_id) >= 2
+            )
+        """).fetchone()[0]
+    )
 
     d2a_s = d2_status_map.get(
         "D2A_VERIFIED_CPV",
@@ -1479,7 +1841,7 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
     d2b_consec = int(d2_consec_cigs.get("D2B_CPV_UNAVAILABLE", 0))
 
     summary: dict[str, Any] = {
-        "schema_version": "1.2",
+        "schema_version": "1.3",
         "evaluated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "silver_db": silver_db.name,
         "totals": {
@@ -1519,6 +1881,8 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
         "D2_rotation": {
             "exempt_lt_5k_cigs": d2_exempt_total,
             "rule_semantics": "all_direct_awards_ordered_ge5k_current_only_with_NOT_EVALUABLE",
+            "gap_bands": "D2-SPLIT <= 7d (summed vs Art. 50 cap); 8-30d neutral transition attribute; D2-ROTATION > 30d",
+            "flagged_cigs_meaning": "D2-ROTATION (> 30 days) only",
             "D2A_verified_cpv": {
                 "category_level": "3-digit CPV group",
                 "denominator_all_ge5k_cigs": d2a_s["ge5k_total"],
@@ -1539,6 +1903,13 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
                 )
                 if d2a_s["ge5k_total"]
                 else 0.0,
+                "same_supplier_by_gap_cigs": {
+                    "le_7d": d2_gap_bands.get(("D2A_VERIFIED_CPV", "LE_7D"), 0),
+                    "d8_30": d2_gap_bands.get(("D2A_VERIFIED_CPV", "D8_30"), 0),
+                    "gt_30d_rotation": d2_gap_bands.get(("D2A_VERIFIED_CPV", "GT_30D"), 0),
+                    "unknown_gap": d2_gap_bands.get(("D2A_VERIFIED_CPV", "UNKNOWN_GAP"), 0),
+                },
+                "split": d2_split.get("D2A_VERIFIED_CPV", _empty_split),
                 "sensitivity_2digit_consecutive_cigs": d2a_2digit_consec_cigs,
                 "sensitivity_2digit_rate_on_all_ge5k_pct": round(
                     100.0 * d2a_2digit_consec_cigs / d2a_s["ge5k_total"], 2
@@ -1561,6 +1932,13 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
                 else 0.0,
                 "repeat_attr_pairs": d2_pair_stats.get("D2B_CPV_UNAVAILABLE", {}).get("repeat_pairs", 0),
                 "repeat_attr_cigs": int(d2_repeat_cigs.get("D2B_CPV_UNAVAILABLE", 0)),
+                "same_supplier_by_gap_cigs": {
+                    "le_7d": d2_gap_bands.get(("D2B_CPV_UNAVAILABLE", "LE_7D"), 0),
+                    "d8_30": d2_gap_bands.get(("D2B_CPV_UNAVAILABLE", "D8_30"), 0),
+                    "gt_30d_rotation": d2_gap_bands.get(("D2B_CPV_UNAVAILABLE", "GT_30D"), 0),
+                    "unknown_gap": d2_gap_bands.get(("D2B_CPV_UNAVAILABLE", "UNKNOWN_GAP"), 0),
+                },
+                "split": d2_split.get("D2B_CPV_UNAVAILABLE", _empty_split),
                 "repeat_attr_rate_pct": round(
                     100.0 * int(d2_repeat_cigs.get("D2B_CPV_UNAVAILABLE", 0)) / d2b_s["ge5k_total"], 2
                 )
@@ -1603,6 +1981,7 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             "structural_project_finance": int(c1_stats[15]),
             "structural_sole_source": int(c1_stats[16]),
             "structural_continuity": int(c1_stats[17]),
+            "part_offers_eq1_withheld_source_conflict": int(c1_stats[18]),
         },
         "C2_all_but_one_excluded_hidden_ui": {
             "denominator_awarded_competitive": int(c2_stats[0]),
@@ -1637,6 +2016,21 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             else 0.0,
             "c3_primary_flagged_procedures": int(c3_proc_stats[11]),
             "c3_union_flagged_procedures": int(c3_proc_stats[12]),
+            "decile_scope": f"above-EU, no urgency/acceleration, stratified by (procedure, contract type), strata >= {C3_DECILE_MIN_STRATUM}",
+            "decile_only_secondary_procedures": int(c3_proc_stats[13]),
+            "c3_secondary_flagged_procedures": int(c3_proc_stats[14]),
+            "primary_rule": "STRONG (<15d) or MODERATE (15-24d) above-EU without urgency; decile-only and WEAK are secondary",
+            "decile_strata": [
+                {
+                    "proc": r[0],
+                    "obj_contr": r[1],
+                    "p10_days": r[2],
+                    "median_days": r[3],
+                    "procedures": int(r[4]),
+                    "decile_le_p10_procedures": int(r[5]),
+                }
+                for r in c3_strata
+            ],
             "lot_level_context": {
                 "total_open_restricted_lots": int(c3_lot_stats[0]),
                 "above_eu_lots_all": int(c3_lot_stats[1]),
@@ -1652,8 +2046,8 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
                     "total_procedures": int(r[1]),
                     "above_eu_procedures": int(r[2]),
                     "positive_window_procedures": int(r[3]),
-                    "p10_days": r[4],
-                    "median_days": r[5],
+                    "primary_procedures": int(r[4]),
+                    "secondary_procedures": int(r[5]),
                     "below_30d_reference_procedures": int(r[6]),
                     "tier_strong_lt15_procedures": int(r[7]),
                     "tier_moderate_15_24_procedures": int(r[8]),
@@ -1667,6 +2061,8 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             "variant_cigs": int(e1_stats[0]),
             "total_variants": int(e1_stats[1]),
             "multi_variant_cigs": int(e1_stats[2]),
+            "single_variant_cigs": int(e1_stats[3]),
+            "ui_role": "multi-variant (>= 2) = SECONDARY execution cue; single variant = attribute",
             "rate_of_all_tenders_pct": round(100.0 * int(e1_stats[0]) / total_tenders, 2)
             if total_tenders
             else 0.0,
@@ -1684,6 +2080,10 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             "false_single_bid_dismissal_candidates": int(queue_stats[6]),
             "repeat_supplier_attr_cigs": int(queue_stats[7]),
             "d2_not_evaluable_cigs": int(queue_stats[8]),
+            "any_primary_signal": int(queue_stats[9]),
+            "scoring": "distinct primary indicator families + corroborated C1 bonus",
+            "primary_family_cigs": {k: int(v) for k, v in family_counts.items()},
+            "same_pair_rules_collapsed_cigs": collapsed_pair_cigs,
         },
     }
 

@@ -38,6 +38,8 @@ export interface QueueFilterState {
   d2Status:
     | ""
     | "CONSECUTIVE_FLAGGED"
+    | "SAME_SUPPLIER_LE7D"
+    | "SAME_SUPPLIER_8_30D"
     | "ROTATED_DIFFERENT_SUPPLIER"
     | "NOT_EVALUABLE"
     | "EXEMPT_LT_5K";
@@ -73,7 +75,11 @@ const PRESET_BUTTONS: Array<{
   hint: string;
 }> = [
   { id: "ALL", label: "All Ranked", hint: "Deterministic co-occurrence order across all 76,485 tenders" },
-  { id: "COOCCURRENCE", label: "Co-Occurrence (>=2)", hint: "Multiple converging signals (highest priority)" },
+  {
+    id: "COOCCURRENCE",
+    label: "Co-Occurrence (>=2)",
+    hint: "Signals from >= 2 distinct indicator families (D2 + D3 on one pair count once)",
+  },
   { id: "C3_C1", label: "C3 + C1", hint: "Short Open/Restricted window + single offer (e.g. B0ACFF0E40)" },
   { id: "C3_STRONG_MOD", label: "C3 Strong / Mod", hint: "Procedure windows <15d or 15–24d below 30-day reference" },
   {
@@ -82,9 +88,13 @@ const PRESET_BUTTONS: Array<{
     hint: "n_off=1 overruled by >=2 offers (e.g. B0D35C06FD dismissal workflow)",
   },
   { id: "D1_BUYER", label: "D1 Buyer Bunching", hint: "Near-cap awards from buyers materially above 2.85% base rate" },
-  { id: "D2_CONSECUTIVE", label: "D2 Consecutive Art. 49", hint: "Consecutive same-supplier direct awards >= €5k" },
+  {
+    id: "D2_CONSECUTIVE",
+    label: "D2 Split / Rotation",
+    hint: "D2-SPLIT: concurrent awards (≤ 7d) summing to the Art. 50 cap · D2-ROTATION: same contractor re-awarded > 30d later",
+  },
   { id: "D3_CONCENTRATION", label: "D3 Concentration", hint: "Direct-award spend share >= 50% on one supplier" },
-  { id: "E1_VARIANTS", label: "E1 Variants", hint: "Post-award contract variants (count & motivo only)" },
+  { id: "E1_VARIANTS", label: "E1 Multi-Variant", hint: "Contracts with >= 2 post-award variants (secondary execution cue)" },
 ];
 
 interface TriageQueueViewProps {
@@ -274,7 +284,9 @@ export function TriageQueueView({
             className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800"
           >
             <option value="">D2 Status: Any</option>
-            <option value="CONSECUTIVE_FLAGGED">D2 Consecutive Flagged</option>
+            <option value="CONSECUTIVE_FLAGGED">D2-ROTATION (&gt; 30d)</option>
+            <option value="SAME_SUPPLIER_LE7D">D2 Same Supplier ≤ 7d (split check)</option>
+            <option value="SAME_SUPPLIER_8_30D">D2 Same Supplier 8–30d (neutral)</option>
             <option value="NOT_EVALUABLE">D2 Not Evaluable (No prior 2024)</option>
             <option value="ROTATED_DIFFERENT_SUPPLIER">D2 Rotated</option>
             <option value="EXEMPT_LT_5K">D2 Exempt (&lt; €5k)</option>

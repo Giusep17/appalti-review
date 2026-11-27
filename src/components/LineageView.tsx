@@ -304,7 +304,19 @@ export function LineageView() {
                 </td>
               </tr>
               <tr>
-                <td className="px-3 py-2 font-semibold text-slate-900">D2-A · Art. 49 CPV3</td>
+                <td className="px-3 py-2 font-semibold text-slate-900">D2-SPLIT · Art. 14 / 50</td>
+                <td className="px-3 py-2 text-slate-600">Primary (CPV3) / secondary</td>
+                <td className="px-3 py-2 font-mono">
+                  {formatInt(Number(asObj(d2a.split).clusters_flagged ?? 0))} CPV3 +{" "}
+                  {formatInt(Number(asObj(d2b.split).clusters_flagged ?? 0))} CPV? clusters ≤ 7d at
+                  the cap
+                </td>
+                <td className="px-3 py-2 text-slate-600">
+                  Same buyer, supplier, category; each award &lt; cap, sum &gt;= cap; scored once
+                </td>
+              </tr>
+              <tr>
+                <td className="px-3 py-2 font-semibold text-slate-900">D2-A · Rotation &gt; 30d</td>
                 <td className="px-3 py-2 text-slate-600">Primary flag</td>
                 <td className="px-3 py-2 font-mono">
                   {formatInt(Number(d2a.flagged_cigs ?? 0))} /{" "}
@@ -314,11 +326,12 @@ export function LineageView() {
                 </td>
                 <td className="px-3 py-2 text-slate-600">
                   {formatInt(Number(d2a.not_evaluable_cigs ?? 0))} first-2024 marked{" "}
-                  <span className="font-mono">NOT_EVALUABLE</span>; &lt;€5k kept in sequence
+                  <span className="font-mono">NOT_EVALUABLE</span>; 8–30d gaps kept as neutral
+                  attributes
                 </td>
               </tr>
               <tr>
-                <td className="px-3 py-2 font-semibold text-slate-900">D2-B · CPV Unavailable</td>
+                <td className="px-3 py-2 font-semibold text-slate-900">D2-B · Rotation, CPV ?</td>
                 <td className="px-3 py-2 text-slate-600">Secondary flag</td>
                 <td className="px-3 py-2 font-mono">
                   {formatInt(Number(d2b.flagged_cigs ?? 0))} /{" "}
@@ -370,7 +383,9 @@ export function LineageView() {
                 <td className="px-3 py-2 font-semibold text-slate-900">
                   C3 · Short Window (Procedure)
                 </td>
-                <td className="px-3 py-2 text-slate-600">Procedure-level</td>
+                <td className="px-3 py-2 text-slate-600">
+                  Primary {formatInt(Number(c3.c3_primary_flagged_procedures ?? 0))} (S+M)
+                </td>
                 <td className="px-3 py-2 font-mono">
                   {formatInt(Number(c3.below_30d_reference_procedures ?? 0))} /{" "}
                   {formatInt(Number(c3.positive_above_eu_procedures ?? 0))} procs (S=
@@ -379,13 +394,15 @@ export function LineageView() {
                   {formatInt(Number(c3.tier_weak_25_29_procedures ?? 0))})
                 </td>
                 <td className="px-3 py-2 text-slate-600">
-                  Keyed on (buyer, numero_gara); below 30-day reference (never &quot;breach&quot;)
+                  Keyed on (buyer, numero_gara); weak &amp; decile-only cues secondary; decile only
+                  within above-EU strata
                 </td>
               </tr>
               <tr>
                 <td className="px-3 py-2 font-semibold text-slate-900">E1 · Post-Award Variants</td>
-                <td className="px-3 py-2 text-slate-600">Execution flag</td>
+                <td className="px-3 py-2 text-slate-600">Secondary (≥ 2) / attribute</td>
                 <td className="px-3 py-2 font-mono">
+                  {formatInt(Number(e1.multi_variant_cigs ?? 0))} multi-variant ·{" "}
                   {formatInt(Number(e1.variant_cigs ?? 0))} CIGs ({formatInt(Number(e1.total_variants ?? 0))}{" "}
                   variants)
                 </td>
