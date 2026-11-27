@@ -2,10 +2,11 @@
 
 Security invariant:
     Raw ANAC CSVs are ingested into an IN-MEMORY DuckDB connection. Every natural
-    person (16-char CF, embedded CF in OTHER-class codes, tipo_soggetto='DITTA
-    INDIVIDUALE', professional title-prefixed names, and bare 2-3 word probable
-    sole-trader names) is HMAC-SHA256 pseudonymized and redacted — with key-level
-    propagation across all entity tables — and free-text fields (`oggetto_lotto`,
+    person supplier (16-char CF, embedded CF in OTHER-class codes, tipo_soggetto='DITTA
+    INDIVIDUALE', abbreviated or full-word professional title names, and bare 2-3 word
+    probable sole-trader names) is HMAC-SHA256 pseudonymized and redacted — with key-level
+    propagation across supplier-side entity tables. Contracting authorities are public bodies
+    and are masked only on hard CF evidence. Free-text fields (`oggetto_lotto`,
     `oggetto_gara`, `numero_gara`, `motivo_variante`) are scrubbed BEFORE writing
     curated silver tables to disk. Zero unmasked PII ever touches disk.
 """
@@ -39,7 +40,9 @@ from pipeline.manifest import (
     load_manifest_tsv,
 )
 from pipeline.pii import (
+    is_natural_person_buyer,
     is_natural_person_entity,
+    is_title_prefixed_entity_name,
     load_hmac_salt,
     mask_person_tax_code,
     redact_free_text,
@@ -506,12 +509,11 @@ def build_snapshot(
         WHERE TRIM(COALESCE(CUP, '')) <> ''
     """)
 
-    # 5. Hardened natural-person classification across ALL entity tables + key-level propagation
+    # 5. Hardened natural-person classification across ALL supplier-side entity tables +
+    #    key-level propagation. Contracting authorities (buyers) are classified separately
+    #    below with CF-only evidence, because supplier name heuristics mask public bodies.
     all_entity_rows = con.execute("""
         SELECT DISTINCT cf_norm, name_raw, tipo_soggetto FROM (
-            SELECT buyer_cf_raw_norm AS cf_norm, buyer_name_raw AS name_raw, '' AS tipo_soggetto
-            FROM silver_tenders_raw
-            UNION ALL
             SELECT cf_norm, name_raw, tipo_soggetto FROM winners_joined
             UNION ALL
             SELECT cf_norm, name_raw, tipo_soggetto FROM participants_dedup_raw
@@ -523,15 +525,63 @@ def build_snapshot(
         )
     """).fetchall()
 
+    # CFs that act as contracting authorities in this snapshot are public bodies: when they
+    # also appear as suppliers/participants (e.g. an Automobile Club bidding), the bare-name
+    # sole-trader heuristic is not applied (hard CF evidence, DITTA INDIVIDUALE and
+    # professional-title rules still are).
+    authority_cf_set = {
+        cf for (cf,) in con.execute("""
+            SELECT DISTINCT buyer_cf_raw_norm FROM silver_tenders_raw
+            WHERE buyer_cf_class = 'CORP_11D'
+        """).fetchall()
+    }
+
     # Propagate natural-person status across every row sharing the same non-empty cf_norm
     masked_cf_set: set[str] = set()
     masked_nameless_person_names: set[str] = set()
+    authority_cfs_spared: set[str] = set()
     for cf_norm, name_raw, tipo_soggetto in all_entity_rows:
+        if (
+            cf_norm in authority_cf_set
+            and (tipo_soggetto or "").strip().upper() != "DITTA INDIVIDUALE"
+            and not is_natural_person_buyer(cf_norm, name_raw)
+            and not is_title_prefixed_entity_name(name_raw)
+        ):
+            if is_natural_person_entity(cf_norm, name_raw, tipo_soggetto):
+                authority_cfs_spared.add(cf_norm)
+            continue
         if is_natural_person_entity(cf_norm, name_raw, tipo_soggetto):
             if cf_norm:
                 masked_cf_set.add(cf_norm)
             elif name_raw:
                 masked_nameless_person_names.add(name_raw)
+
+    # 5a. Buyers: mask ONLY on hard natural-person evidence (16-char CF or embedded personal CF).
+    #     Never inherit supplier-side name heuristics via key propagation.
+    buyer_rows = con.execute("""
+        SELECT DISTINCT buyer_cf_raw_norm, buyer_name_raw FROM silver_tenders_raw
+    """).fetchall()
+    buyer_masked_cf_set: set[str] = set()
+    buyer_masked_nameless: set[str] = set()
+    for cf_norm, name_raw in buyer_rows:
+        if is_natural_person_buyer(cf_norm, name_raw):
+            if cf_norm:
+                buyer_masked_cf_set.add(cf_norm)
+            elif name_raw:
+                buyer_masked_nameless.add(name_raw)
+
+    con.execute("CREATE TEMP TABLE pii_buyer_map (cf_norm VARCHAR PRIMARY KEY, cf_masked VARCHAR)")
+    if buyer_masked_cf_set:
+        con.executemany(
+            "INSERT INTO pii_buyer_map VALUES (?, ?)",
+            [(cf, mask_person_tax_code(cf, salt_bytes)) for cf in sorted(buyer_masked_cf_set)],
+        )
+    con.execute("CREATE TEMP TABLE pii_buyer_name_only_map (name_raw VARCHAR PRIMARY KEY, cf_masked VARCHAR)")
+    if buyer_masked_nameless:
+        con.executemany(
+            "INSERT INTO pii_buyer_name_only_map VALUES (?, ?)",
+            [(nm, mask_person_tax_code(nm.upper(), salt_bytes)) for nm in sorted(buyer_masked_nameless)],
+        )
 
     con.execute("CREATE TEMP TABLE pii_hmac_map (cf_norm VARCHAR PRIMARY KEY, cf_masked VARCHAR)")
     if masked_cf_set:
@@ -652,8 +702,9 @@ def build_snapshot(
             t.proc_bucket
         FROM silver_tenders_raw t
         JOIN tender_text_clean tc ON t.cig = tc.cig
-        LEFT JOIN pii_hmac_map m ON t.buyer_cf_raw_norm = m.cf_norm
-        LEFT JOIN pii_name_only_map mn ON t.buyer_cf_raw_norm = '' AND t.buyer_name_raw = mn.name_raw
+        LEFT JOIN pii_buyer_map m ON t.buyer_cf_raw_norm = m.cf_norm
+        LEFT JOIN pii_buyer_name_only_map mn
+          ON t.buyer_cf_raw_norm = '' AND t.buyer_name_raw = mn.name_raw
     """)
 
     con.execute("CREATE TABLE silver.tender_cpv_aux AS SELECT * FROM silver_tender_cpv_aux")
@@ -832,7 +883,13 @@ def build_snapshot(
         ),
         "cup_tag_cigs": int(con.execute("SELECT COUNT(DISTINCT cig) FROM silver.cup_tags").fetchone()[0]),
         "join_orphans": int(con.execute("SELECT COUNT(*) FROM silver.join_orphans").fetchone()[0]),
-        "distinct_natural_persons_masked": len(masked_cf_set) + len(masked_nameless_person_names),
+        "distinct_natural_persons_masked": len(masked_cf_set | buyer_masked_cf_set)
+        + len(masked_nameless_person_names | buyer_masked_nameless),
+        "buyers_masked_natural_person": len(buyer_masked_cf_set) + len(buyer_masked_nameless),
+        "buyer_tenders_masked_natural_person": int(
+            con.execute("SELECT COUNT(*) FROM silver.tenders WHERE buyer_is_natural_person").fetchone()[0]
+        ),
+        "authority_cfs_spared_as_supplier": len(authority_cfs_spared - masked_cf_set),
         "tenders_freetext_redacted": redacted_freetext_cigs,
         "tenders_numero_gara_redacted": redacted_numero_gara_cnt,
         "cross_month_duplicate_cigs": cross_month_dup_cigs,
@@ -873,7 +930,10 @@ def build_snapshot(
                 "tipo_soggetto = DITTA INDIVIDUALE",
                 "title-prefixed or mid-name professional title",
                 "bare 2-3 word pure-alpha 11-digit entity lacking legal-form token",
-                "key-level propagation across all entity tables",
+                "key-level propagation across all supplier-side entity tables",
+                "contracting authorities (buyers): masked only on 16-char or embedded personal CF; "
+                "never by name heuristics",
+                "abbreviated (ING., AVV.) and full-word (ARCHITETTO, NOTAIO) professional titles",
                 "free-text redaction of personal CFs and professional title+name mentions",
             ],
             "distinct_natural_persons_masked": silver_counts["distinct_natural_persons_masked"],

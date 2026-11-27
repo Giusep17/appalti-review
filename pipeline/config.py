@@ -28,13 +28,31 @@ CF_PERSON_UNANCHORED_BROAD_REGEX = (
     r"[A-Z]{6}[0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z]"
 )
 
-# Title-prefixed or mid-name professional titles in entity names (Italian sole professionals)
+# Full-word Italian professional titles (e.g. "NOTAIO MARIO ROSSI", "ARCHITETTO BIANCHI").
+# Composite qualifiers ("PERITO INDUSTRIALE", "DOTTORE COMMERCIALISTA") are consumed as part of
+# the title so the following personal name is still caught. Plurals ("ARCHITETTI") and nouns
+# ("INGEGNERIA", "ARCHITETTURA") never match because the title must be followed by whitespace.
+FULLWORD_TITLE_CORE = (
+    r"(?:AVVOCATO|AVVOCATESSA|NOTAIO|INGEGNERE|ARCHITETTO|GEOMETRA|"
+    r"PERITO(?:\s+(?:INDUSTRIALE|AGRARIO|EDILE|CHIMICO|ELETTROTECNICO|MECCANICO))?|"
+    r"DOTTORE(?:\s+(?:COMMERCIALISTA|AGRONOMO|FORESTALE))?|"
+    r"DOTTORESSA(?:\s+(?:COMMERCIALISTA|AGRONOMA|FORESTALE))?|"
+    r"PROFESSORE|PROFESSORESSA|RAGIONIERE|RAGIONIERA|GEOLOGO|GEOLOGA|AGRONOMO|AGRONOMA|"
+    r"COMMERCIALISTA)"
+)
+
+# Title-prefixed or mid-name professional titles in entity names (Italian sole professionals).
+# Abbreviated titles ("ING.", "ARCH ") and full-word titles ("ARCHITETTO ") are both covered.
 TITLE_PREFIX_ENTITY_REGEX = (
-    r"(^|[^A-Z])(ING|ARCH|AVV|DOTT\.?SSA|DOTT|DR\.?SSA|DR|GEOM|GEOL|PER\.?\s*IND|RAG|PROF\.?SSA|PROF|AGR)"
-    r"(\.\s*|\s+)[A-Z]"
+    r"(^|[^A-Z])(?:"
+    r"(?:ING|ARCH|AVV|DOTT\.?SSA|DOTT|DR\.?SSA|DR|GEOM|GEOL|PER\.?\s*IND|RAG|PROF\.?SSA|PROF|AGR)"
+    r"(?:\.\s*|\s+)"
+    r"|" + FULLWORD_TITLE_CORE + r"\s+"
+    r")[A-Z]"
 )
 TITLE_PREFIX_STRICT_START_REGEX = (
-    r"^(ING|ARCH|AVV|DOTT\.?SSA|DOTT|DR\.?SSA|DR|GEOM|GEOL|PER\.?\s*IND|RAG|PROF\.?SSA|PROF|AGR)(\.|\s)"
+    r"^(?:(?:ING|ARCH|AVV|DOTT\.?SSA|DOTT|DR\.?SSA|DR|GEOM|GEOL|PER\.?\s*IND|RAG|PROF\.?SSA|PROF|AGR)(?:\.|\s)"
+    r"|" + FULLWORD_TITLE_CORE + r"\s)"
 )
 
 # Legal-form / corporate / institutional tokens exempting bare 2-3 word 11-digit entities

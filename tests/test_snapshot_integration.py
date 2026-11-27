@@ -70,7 +70,8 @@ def _assert_zero_pii_leakage(db_path: Path, manifest_path: Path) -> None:
                 assert not contains_embedded_personal_cf(val, strict_key_mode=is_key_col), (
                     f"Embedded personal CF leak in {tbl}.{col}"
                 )
-                if col in ("buyer_name", "supplier_name", "participant_name", "subcontractor_name"):
+                # buyer_name is a public body (schools are often named "IST. PROF. ..."): CF check only
+                if col in ("supplier_name", "participant_name", "subcontractor_name"):
                     assert not is_title_prefixed_entity_name(val), (
                         f"Unmasked title-prefixed entity name in {tbl}.{col}"
                     )
@@ -79,9 +80,15 @@ def _assert_zero_pii_leakage(db_path: Path, manifest_path: Path) -> None:
                         f"Unredacted professional title+name in {tbl}.{col}"
                     )
 
+    # 5. Contracting authorities are masked ONLY on hard CF evidence (never as bare-name sole traders)
+    masked_corp_buyers = con.execute(
+        "SELECT COUNT(*) FROM tenders WHERE buyer_is_natural_person AND buyer_cf_class = 'CORP_11D'"
+    ).fetchone()[0]
+    assert masked_corp_buyers == 0, f"{masked_corp_buyers} public-body tenders masked as sole traders"
+
     con.close()
 
-    # 5. Manifest JSON free of embedded personal CFs
+    # 6. Manifest JSON free of embedded personal CFs
     m_txt = manifest_path.read_text(encoding="utf-8")
     assert not contains_embedded_personal_cf(m_txt, strict_key_mode=False)
 

@@ -12,7 +12,9 @@ from pipeline.pii import (
     contains_embedded_personal_cf,
     has_freetext_title_leak,
     is_bare_probable_person_name,
+    is_natural_person_buyer,
     is_natural_person_entity,
+    is_title_prefixed_entity_name,
     load_hmac_salt,
     mask_entity,
     mask_person_tax_code,
@@ -116,3 +118,81 @@ def test_persistent_salt_required_for_non_test_builds(
     monkeypatch.setenv("APPALTI_HMAC_SALT", "env-persistent-salt-value-9999")
     s3, src3 = load_hmac_salt(salt_file=salt_path, allow_ephemeral=False)
     assert s3 == b"env-persistent-salt-value-9999" and src3 == "env:APPALTI_HMAC_SALT"
+
+
+def test_fullword_professional_titles_are_detected_in_entities() -> None:
+    # Regression: full-word titles leaked through the abbreviation-only detector
+    for name in (
+        "NOTAIO MARIO ROSSI",
+        "ARCHITETTO LUCA BIANCHI",
+        "AVVOCATO GIULIA VERDI",
+        "INGEGNERE PAOLO NERI",
+        "GEOMETRA CARLO NERI",
+        "GEOLOGO SERGIO PAOLI",
+        "DOTTORESSA ANNA RIVA",
+        "PROFESSORE LUIGI SALA",
+        "RAGIONIERE ENZO FUMAGALLI",
+        "AGRONOMO PIETRO COLOMBO",
+        "PERITO INDUSTRIALE MARCO VILLA",
+        "DOTTORE COMMERCIALISTA ELENA GALLI",
+        "STUDIO DEL NOTAIO PAOLO BRAMBILLA",
+        "BRAMBILLA GEOMETRA MARCO",
+    ):
+        assert is_title_prefixed_entity_name(name), name
+        assert is_natural_person_entity("01234567890", name, "IMPRESA"), name
+    assert is_natural_person_entity("01234567890", "STUDIO NOTARILE BRAMBILLA", "IMPRESA")
+    # Plurals and nouns never match
+    for name in (
+        "ORDINE DEGLI ARCHITETTI DI MILANO",
+        "SOCIETA DI INGEGNERIA S.R.L.",
+        "ARCHITETTURA E PAESAGGIO S.R.L.",
+        "COLLEGIO DEI GEOMETRI",
+    ):
+        assert not is_title_prefixed_entity_name(name), name
+
+
+def test_fullword_professional_titles_are_redacted_in_free_text() -> None:
+    cases = {
+        "DECRETO DI NOMINA AL NOTAIO MARIO FERRARI PER ROGITO": ("FERRARI",),
+        "INCARICO ALL'ARCHITETTO LUCA BIANCHI PROGETTO": ("BIANCHI",),
+        "PATROCINIO LEGALE AVVOCATO GIULIA VERDI": ("VERDI",),
+        "COLLAUDO STATICO INGEGNERE PAOLO DI MARIA": ("MARIA",),
+        "PERIZIA PERITO INDUSTRIALE MARCO VILLA": ("VILLA",),
+        "RELAZIONE DOTTORE AGRONOMO PIETRO COLOMBO": ("COLOMBO",),
+        "incarico geologo sergio paoli relazione": ("paoli",),
+    }
+    for text, names in cases.items():
+        out = redact_free_text(text)
+        assert REDACTED_PROFESSIONAL_TEXT in out, text
+        for nm in names:
+            assert nm not in out, text
+        assert not has_freetext_title_leak(out), out
+        assert has_freetext_title_leak(text), text
+
+    # Generic professional phrasing stays readable (no name follows the title)
+    for text in (
+        "SERVIZI DI INGEGNERIA E ARCHITETTURA",
+        "INCARICO A INGEGNERE PER LA PROGETTAZIONE ESECUTIVA",
+        "NOMINA ARCHITETTO ESTERNO",
+        "AFFIDAMENTO INCARICO GEOLOGO INCARICATO",
+    ):
+        assert redact_free_text(text) == text, text
+        assert not has_freetext_title_leak(text), text
+
+
+def test_contracting_authorities_exempt_from_name_heuristics() -> None:
+    # Regression: 34 Lombardia authorities were masked as sole traders by the bare-name rule
+    for name in (
+        "AUTOMOBILE CLUB COMO",
+        "PARCO NORD MILANO",
+        "CITTA DI GOITO",
+        "UNIONE COLLI MANTOVANI",
+        "IST. PROF.STAT.PER I SERV.COMMERC. G. PESSINA",
+    ):
+        assert is_natural_person_entity("01234567890", name, "")  # supplier rule would mask
+        assert not is_natural_person_buyer("01234567890", name), name
+    # Hard CF evidence still masks a buyer
+    assert is_natural_person_buyer("RSSMRA80A01F205X", "COMUNE DI TEST")
+    assert is_natural_person_buyer("RSSMRA80A01F205X/01963200355", "ENTE TEST")
+    assert is_natural_person_buyer("01234567890", "GESTIONE C.F. RSSMRA80A01F205X")
+    assert not is_natural_person_buyer("", "")

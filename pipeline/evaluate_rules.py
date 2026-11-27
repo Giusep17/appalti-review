@@ -140,7 +140,7 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
         CREATE TABLE gold_buyer_d1_patterns AS
         SELECT
             buyer_key,
-            ANY_VALUE(buyer_name) AS buyer_name,
+            MIN(buyer_name) AS buyer_name,
             COUNT(*) AS standalone_awards,
             COUNT(*) FILTER (WHERE is_near_cap_90) AS near_cap_90_count,
             COUNT(*) FILTER (WHERE is_near_cap_95) AS near_cap_95_count,
@@ -345,9 +345,9 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             SELECT
                 d2_tier,
                 buyer_key,
-                ANY_VALUE(buyer_name) AS buyer_name,
+                MIN(buyer_name) AS buyer_name,
                 supplier_key,
-                ANY_VALUE(supplier_name) AS supplier_name,
+                MIN(supplier_name) AS supplier_name,
                 BOOL_OR(supplier_is_natural_person) AS supplier_is_natural_person,
                 group_bucket,
                 COUNT(DISTINCT cig) FILTER (WHERE importo_lotto >= {ART49_ROTATION_EXEMPT_THRESHOLD}) AS repeat_cig_count,
@@ -409,7 +409,7 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
         buyer_tot AS (
             SELECT
                 t.buyer_key,
-                ANY_VALUE(t.buyer_name) AS buyer_name,
+                MIN(t.buyer_name) AS buyer_name,
                 COUNT(DISTINCT t.cig) AS buyer_award_count,
                 SUM(t.importo_lotto) AS buyer_total_spend
             FROM tenders t
@@ -423,7 +423,7 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             SELECT
                 t.buyer_key,
                 w.supplier_key,
-                ANY_VALUE(w.supplier_name) AS supplier_name,
+                MIN(w.supplier_name) AS supplier_name,
                 BOOL_OR(w.is_natural_person) AS supplier_is_natural_person,
                 COUNT(DISTINCT t.cig) AS pair_award_count,
                 SUM(t.importo_lotto / wc.n_win) AS pair_spend,
@@ -1138,11 +1138,13 @@ def evaluate_rules(silver_db: Path, out_summary_json: Path) -> dict[str, Any]:
             SELECT DISTINCT UNNEST(cigs) AS cig FROM gold_d2_pairs
         ),
         win_primary AS (
+            -- primary_supplier_name is taken from the SAME row as primary_supplier_key
+            -- (deterministic tie-break on name), never ANY_VALUE across co-winners.
             SELECT
                 cig,
                 COUNT(DISTINCT supplier_key) AS winner_count,
                 MIN(supplier_key) AS primary_supplier_key,
-                ANY_VALUE(supplier_name) AS primary_supplier_name,
+                ARG_MIN(supplier_name, supplier_key || chr(31) || supplier_name) AS primary_supplier_name,
                 BOOL_OR(is_natural_person) AS has_natural_person_winner
             FROM winners
             GROUP BY cig

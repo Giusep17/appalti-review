@@ -101,6 +101,11 @@ def _create_synthetic_rule_db(db_path: Path) -> None:
         ("C3S1", "2024_01", "COMPETITIVE", "PROCEDURA APERTA", "SERVIZI", "SUB 1", "GS 1", "GS1", "72200000-7", "72", "SETTORI ORDINARI", 150000, 150000, "2024-01-01", "2024-01-19", 18, "02222222222", "COMUNE BETA", "0", "NON APPLICABILE", False),
         ("C3S2", "2024_01", "COMPETITIVE", "PROCEDURA APERTA", "SERVIZI", "SUB 2", "GS 2", "GS2", "72200000-7", "72", "SETTORI ORDINARI", 150000, 150000, "2024-01-01", "2024-01-19", 18, "02222222222", "COMUNE BETA", "0", "NON APPLICABILE", False),
     ]
+    # Multi-winner tender (negotiated, not Open/Restricted, no award row -> no C1/C3 effect):
+    # primary_supplier_name must come from the same row as primary_supplier_key (MIN key).
+    tenders_rows.append(
+        ("M601", "2024_01", "COMPETITIVE", "PROCEDURA NEGOZIATA SENZA PREVIA PUBBLICAZIONE", "SERVIZI", "MULTI", "GM", "GM1", "72200000-7", "72", "SETTORI ORDINARI", 50000, 50000, "2024-01-01", "2024-01-01", 0, "04444444444", "COMUNE DELTA", "0", "NON APPLICABILE", False)
+    )
     for i in range(1, 21):
         tenders_rows.append(
             (f"C3B{i:02d}", "2024_01", "COMPETITIVE", "PROCEDURA APERTA", "SERVIZI", f"BASE {i}", f"GB {i}", f"GB{i}", "72200000-7", "72", "SETTORI ORDINARI", 300000, 300000, "2024-01-01", "2024-02-10", 40, "02222222222", "COMUNE BETA", "0", "NON APPLICABILE", False)
@@ -123,6 +128,8 @@ def _create_synthetic_rule_db(db_path: Path) -> None:
         ("D401", "A10", "90000000003", "CORP_11D", False, "FORNITORE C S.R.L.", "MONO", "IMPRESA"),
         ("D402", "A11", "90000000003", "CORP_11D", False, "FORNITORE C S.R.L.", "MONO", "IMPRESA"),
         ("D501", "A12", "90000000004", "CORP_11D", False, "FORNITORE D S.R.L.", "MONO", "IMPRESA"),
+        ("M601", "M1", "90000000009", "CORP_11D", False, "AAA SECONDO S.R.L.", "MANDANTE", "IMPRESA"),
+        ("M601", "M1", "00000000009", "CORP_11D", False, "ZETA PRIMO S.R.L.", "MANDATARIA", "IMPRESA"),
     ]
     con.executemany("INSERT INTO winners VALUES (?, ?, ?, ?, ?, ?, ?, ?)", winner_map)
     con.close()
@@ -173,6 +180,12 @@ def test_synthetic_d2_sequence_not_evaluable_and_c3_procedure_scoring(tmp_path: 
         "D302": "CONSECUTIVE_FLAGGED",
         "D303": "EXEMPT_LT_5K",
     }
+
+    # Regression: primary supplier name always belongs to primary supplier key on multi-winner CIGs
+    m601 = con.execute(
+        "SELECT winner_count, primary_supplier_key, primary_supplier_name FROM gold_triage_queue WHERE cig = 'M601'"
+    ).fetchone()
+    assert m601 == (2, "00000000009", "ZETA PRIMO S.R.L.")
 
     # Multi-lot C3 procedure puts ONLY 1 STRONG item (C301A) in queue; siblings get 0 signals + lot ref
     c3_q = dict(
@@ -329,6 +342,15 @@ def test_full_year_2024_rules_and_dry_run_seed(tmp_path: Path) -> None:
         "SELECT COUNT(*) FROM gold_flag_events "
         "WHERE LOWER(statutory_ref || ' ' || evidence_json || ' ' || benign_explanation) LIKE '%breach%'"
     ).fetchone()[0] == 0
+    # Regression: 0 queue rows whose primary_supplier_name belongs to a different co-winner
+    assert con.execute("""
+        SELECT COUNT(*) FROM gold_triage_queue q
+        WHERE q.primary_supplier_key IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM winners w
+            WHERE w.cig = q.cig AND w.supplier_key = q.primary_supplier_key
+              AND w.supplier_name = q.primary_supplier_name)
+    """).fetchone()[0] == 0
     con.close()
 
     seed_dir = tmp_path / "pg_seed"

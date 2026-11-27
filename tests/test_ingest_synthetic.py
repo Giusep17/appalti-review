@@ -137,10 +137,13 @@ def _build_synthetic_fixture(tmp_path: Path) -> Path:
         _make_cig_row(
             "B000000004", "02", proc="PROCEDURA APERTA", lotto="500000.0",
             pub="2024-02-01", scad="2024-02-15",
+            oggetto_lotto="ATTO DI NOMINA AL NOTAIO MARIO FERRARI PER ROGITO",
         ),
+        # Public body with a bare 3-word name: must NOT be masked as a sole trader
         _make_cig_row(
             "B000000005", "02", proc="AFFIDAMENTO DIRETTO", cig_aq="9999999999",
             mod_real="CONTRATTO D'APPALTO DISCENDENTE DA ACCORDO QUADRO/CONVENZIONE SENZA SUCCESSIVO CONFRONTO COMPETITIVO",
+            buyer_cf="02345678901", buyer_name="AUTOMOBILE CLUB TEST",
         ),
     ]
     _write_csv(data_dir / "cig_csv_2024_01.csv", CIG_HEADERS, m1_rows)
@@ -214,6 +217,8 @@ def _build_synthetic_fixture(tmp_path: Path) -> Path:
     # Also include 11111111112 as IMPRESA on B1 to verify key-level propagation from DITTA INDIVIDUALE!
     _write_csv(data_dir / "partecipanti_csv.csv", PART_HEADERS, [
         {"cig": "B000000001", "ruolo": "OPERATORE ECONOMICO MONOSOGGETTIVO", "codice_fiscale": "11111111112", "denominazione": "OFFICINA BIANCHI", "tipo_soggetto": "IMPRESA"},
+        # Full-word title on an 11-digit key must be masked like the abbreviated form
+        {"cig": "B000000001", "ruolo": "OPERATORE ECONOMICO MONOSOGGETTIVO", "codice_fiscale": "11111111115", "denominazione": "ARCHITETTO LUCA NERI", "tipo_soggetto": "IMPRESA"},
         {"cig": "B000000004", "ruolo": "MANDATARIA", "codice_fiscale": "09876543210", "denominazione": "COSTRUZIONI ALPHA S.R.L.", "tipo_soggetto": "IMPRESA"},
         {"cig": "B000000004", "ruolo": "MANDANTE", "codice_fiscale": "22222222222", "denominazione": "BETA S.R.L.", "tipo_soggetto": "IMPRESA"},
         {"cig": "B000000004", "ruolo": "IMPRESA AUSILIARIA", "codice_fiscale": "33333333333", "denominazione": "GAMMA S.P.A.", "tipo_soggetto": "IMPRESA"},
@@ -270,7 +275,8 @@ def test_synthetic_multi_month_ingest_and_hardened_pii(tmp_path: Path) -> None:
     assert payload["silver_counts"]["direct_standalone_non_ordinary_settore"] == 0
     assert payload["silver_counts"]["join_orphans"] == 2
     assert payload["pii_masking"]["salt_source"] == "file:test_hmac_salt"
-    assert payload["silver_counts"]["tenders_freetext_redacted"] == 1
+    assert payload["silver_counts"]["tenders_freetext_redacted"] == 2
+    assert payload["silver_counts"]["buyers_masked_natural_person"] == 0
     assert payload["silver_counts"]["tenders_numero_gara_redacted"] == 1
 
     con = duckdb.connect(str(out_db), read_only=True)
@@ -291,6 +297,24 @@ def test_synthetic_multi_month_ingest_and_hardened_pii(tmp_path: Path) -> None:
     assert p_b1[0].startswith("PERSON_")
     assert p_b1[1] == REDACTED_PERSON_NAME
     assert p_b1[2] is True
+
+    # Full-word titled participant is masked
+    p_arch = con.execute(
+        "SELECT COUNT(*) FROM participants WHERE cig='B000000001' AND is_natural_person = TRUE"
+    ).fetchone()[0]
+    assert p_arch == 2
+    assert con.execute("SELECT COUNT(*) FROM participants WHERE participant_name LIKE '%NERI%'").fetchone()[0] == 0
+
+    # Contracting authorities are never masked by supplier name heuristics
+    b5_buyer = con.execute(
+        "SELECT buyer_key, buyer_name, buyer_is_natural_person FROM tenders WHERE cig='B000000005'"
+    ).fetchone()
+    assert b5_buyer == ("02345678901", "AUTOMOBILE CLUB TEST", False)
+    assert con.execute("SELECT COUNT(*) FROM tenders WHERE buyer_is_natural_person").fetchone()[0] == 0
+
+    # Full-word title in object text is redacted
+    b4_ol = con.execute("SELECT oggetto_lotto FROM tenders WHERE cig='B000000004'").fetchone()[0]
+    assert "FERRARI" not in b4_ol and REDACTED_PROFESSIONAL_TEXT in b4_ol
 
     # Consortium-aware offer count on B4: 4 distinct CFs -> 2 offers
     ps = con.execute(
@@ -316,7 +340,8 @@ def test_synthetic_multi_month_ingest_and_hardened_pii(tmp_path: Path) -> None:
                 assert not contains_embedded_personal_cf(val, strict_key_mode=is_key), f"CF leak in {tbl}.{col}: {val}"
                 if col in ("oggetto_lotto", "oggetto_gara", "motivo_variante", "motivo_variante_raw"):
                     assert not has_freetext_title_leak(val), f"Title leak in {tbl}.{col}: {val}"
-                if col in ("buyer_name", "supplier_name", "participant_name", "subcontractor_name"):
+                # buyer_name is a public body (schools are often named "IST. PROF. ..."): CF check only
+                if col in ("supplier_name", "participant_name", "subcontractor_name"):
                     assert not is_title_prefixed_entity_name(val), f"Title-prefixed entity leak in {tbl}.{col}: {val}"
 
     assert con.execute("SELECT COUNT(*) FROM winners WHERE is_natural_person = FALSE AND tipo_soggetto = 'DITTA INDIVIDUALE'").fetchone()[0] == 0

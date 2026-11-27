@@ -14,6 +14,7 @@ from pipeline.config import (
     CF_PERSON_16A_REGEX,
     CF_PERSON_UNANCHORED_BROAD_REGEX,
     CF_PERSON_UNANCHORED_REGEX,
+    FULLWORD_TITLE_CORE,
     LEGAL_FORM_OR_INSTITUTION_REGEX,
     REDACTED_CF_TEXT,
     REDACTED_PERSON_NAME,
@@ -31,7 +32,9 @@ _RE_TITLE_ENTITY = re.compile(TITLE_PREFIX_ENTITY_REGEX)
 _RE_TITLE_START = re.compile(TITLE_PREFIX_STRICT_START_REGEX)
 _RE_LEGAL_FORM = re.compile(LEGAL_FORM_OR_INSTITUTION_REGEX)
 _RE_PURE_ALPHA_2_3 = re.compile(r"^[A-ZÀ-ÖØ-Þ'-]+(?:\s+[A-ZÀ-ÖØ-Þ'-]+){1,2}$")
-_RE_STUDIO_INDIV = re.compile(r"^STUDIO(\s+TECNICO|\s+LEGALE|\s+PROFESSIONALE)?\s+[A-ZÀ-ÖØ-Þ'-]+(\s+[A-ZÀ-ÖØ-Þ'-]+)?$")
+_RE_STUDIO_INDIV = re.compile(
+    r"^STUDIO(\s+TECNICO|\s+LEGALE|\s+PROFESSIONALE|\s+NOTARILE)?\s+[A-ZÀ-ÖØ-Þ'-]+(\s+[A-ZÀ-ÖØ-Þ'-]+)?$"
+)
 
 # Free-text professional title + following name tokens (handles dotted/undotted, apostrophe prefix, Italian surname particles)
 _TITLE_CORE = r"(?:ING|ARCH|AVV|DOTT\.?SSA|DOTT|DR\.?SSA|DR|GEOM|GEOL|PER\.?\s*IND|RAG|PROF\.?SSA|PROF|AGR|SIG\.?RA|SIGG|SIG)"
@@ -45,6 +48,22 @@ _RE_FREETEXT_TITLE_DOT = re.compile(
 # Pattern 2: Title without dot followed by space + capitalized name word(s), e.g. "AVV ROSSI MARIO", "GEOM BIANCHI"
 _RE_FREETEXT_TITLE_NODOT = re.compile(
     rf"(?i)(?<![A-Za-zÀ-ÖØ-öø-ÿ])(?:ING|ARCH|AVV|DOTT\.?SSA|DOTT|DR\.?SSA|DR|GEOM|GEOL|RAG|PROF\.?SSA|PROF)\s+(?:{_NAME_PARTICLE}\s+)?{_NAME_WORD}(?:\s+(?:{_NAME_PARTICLE}\s+)?{_NAME_WORD}){{0,2}}"
+)
+# Pattern 3: Full-word title followed by a name, e.g. "NOTAIO MARIO ROSSI", "ARCHITETTO DI MARIA",
+# "PERITO INDUSTRIALE VERDI". The first following word must not be a function word or generic
+# qualifier ("INGEGNERE PER LA PROGETTAZIONE", "ARCHITETTO ESTERNO") so object text stays readable;
+# name particles (DI, DE, LA, ...) are NOT stop words because they start real surnames.
+_FULLWORD_STOPWORDS = (
+    r"(?:PER|E|ED|O|IN|AD|AL|ALLO|ALLA|AI|AGLI|ALLE|CON|SU|SUL|SULLA|TRA|FRA|CHE|IL|GLI|UN|UNO|UNA|"
+    r"NEL|NELLA|NEI|PRESSO|INCARICATO|INCARICATA|ESTERNO|ESTERNA|ESPERTO|ESPERTA|PROGETTISTA|"
+    r"ISCRITTO|ISCRITTA|LIBERO|LIBERA|PROFESSIONISTA|ABILITATO|ABILITATA|COMPETENTE|QUALIFICATO|"
+    r"QUALIFICATA|NOMINATO|NOMINATA|DESIGNATO|DESIGNATA|ROGANTE|INCARICO|JUNIOR|SENIOR|SERVIZI|"
+    r"SERVIZIO|PRESTAZIONI|PRESTAZIONE)"
+)
+_RE_FREETEXT_TITLE_FULLWORD = re.compile(
+    rf"(?i)(?<![A-Za-zÀ-ÖØ-öø-ÿ]){FULLWORD_TITLE_CORE}\s+"
+    rf"(?!{_FULLWORD_STOPWORDS}(?![A-Za-zÀ-ÖØ-öø-ÿ']))"
+    rf"(?:{_NAME_PARTICLE}\s+)?{_NAME_WORD}(?:\s+(?:{_NAME_PARTICLE}\s+)?{_NAME_WORD}){{0,2}}"
 )
 # Leak-check detector for any remaining title + word in free text (case-insensitive)
 _RE_FREETEXT_TITLE_LEAK = re.compile(
@@ -160,7 +179,8 @@ def is_natural_person_entity(
     Triggers on ANY of:
       1. Exact 16-char CF or unanchored embedded personal CF in tax code or entity name;
       2. tipo_soggetto == 'DITTA INDIVIDUALE';
-      3. Professional title-prefixed or mid-name titled entity name (ING., ARCH., AVV., ...);
+      3. Professional title-prefixed or mid-name titled entity name, abbreviated (ING., ARCH.,
+         AVV., ...) or full-word (ARCHITETTO, NOTAIO, PERITO INDUSTRIALE, ...);
       4. Bare 2-3 word pure-alpha 11-digit name (or individual STUDIO) with no legal-form token.
     """
     norm_cf = normalize_tax_code(raw_cf)
@@ -178,6 +198,24 @@ def is_natural_person_entity(
     if is_bare_probable_person_name(cf_class, raw_name):
         return True
     return False
+
+
+def is_natural_person_buyer(raw_cf: str | None, raw_name: str | None) -> bool:
+    """Natural-person classifier for contracting authorities (stazioni appaltanti).
+
+    Buyers in ANAC BDNCP are public bodies or bodies governed by public law, so the name
+    heuristics used for suppliers (bare 2-3 word name, professional title) are NOT applied:
+    on Lombardia 2024 they masked 34 real authorities (e.g. "AUTOMOBILE CLUB COMO",
+    "PARCO NORD MILANO", "CITTA DI GOITO") and a school named after a person. Only hard
+    evidence of a natural person is accepted: a 16-char personal CF as the key, or an
+    embedded personal CF in the key or in the name text.
+    """
+    norm_cf = normalize_tax_code(raw_cf)
+    if classify_tax_code(norm_cf) == "PERSON_16A":
+        return True
+    if contains_embedded_personal_cf(norm_cf, strict_key_mode=True):
+        return True
+    return contains_embedded_personal_cf(raw_name, strict_key_mode=False)
 
 
 def mask_person_tax_code(normalized: str, salt: bytes) -> str:
@@ -220,16 +258,17 @@ def redact_free_text(text: str | None, *, salt: bytes | None = None, preserve_ke
 
     out = _RE_CF_UNANCHORED_BROAD_CI.sub(_cf_repl, text)
     if not preserve_key:
+        out = _RE_FREETEXT_TITLE_FULLWORD.sub(REDACTED_PROFESSIONAL_TEXT, out)
         out = _RE_FREETEXT_TITLE_DOT.sub(REDACTED_PROFESSIONAL_TEXT, out)
         out = _RE_FREETEXT_TITLE_NODOT.sub(REDACTED_PROFESSIONAL_TEXT, out)
     return out
 
 
 def has_freetext_title_leak(text: str | None) -> bool:
-    """Return True if free text still contains an unredacted professional title + word."""
+    """Return True if free text still contains an unredacted professional title + name."""
     if not text:
         return False
-    return bool(_RE_FREETEXT_TITLE_LEAK.search(text))
+    return bool(_RE_FREETEXT_TITLE_LEAK.search(text) or _RE_FREETEXT_TITLE_FULLWORD.search(text))
 
 
 def load_hmac_salt(
