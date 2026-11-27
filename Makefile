@@ -1,4 +1,4 @@
-.PHONY: help setup init-salt check-node lint test ingest-march ingest-2024 lineage rules-march rules-2024 seed-dry-run web-verify verify-m1 verify-m2 verify-m3 verify-m4 verify
+.PHONY: help setup init-salt check-node lint test ingest-march ingest-2024 lineage rules-march rules-2024 seed-dry-run precision-sample web-verify verify-m1 verify-m2 verify-m3 verify-m4 verify
 
 PYTHON ?= .venv/bin/python
 PYTEST ?= .venv/bin/pytest
@@ -17,6 +17,7 @@ help:
 	@echo "  rules-march   Evaluate M3 red-flag rules on March 2024 regression fixture"
 	@echo "  rules-2024    Evaluate M3 red-flag rules on full-year 2024 Lombardia snapshot"
 	@echo "  seed-dry-run  Export PII-verified Postgres seed bundle to data/pg_seed_dry_run"
+	@echo "  precision-sample  Export 30-case precision sheet to gitignored .local/precision_sample.csv"
 	@echo "  test          Run full pytest suite"
 	@echo "  lint          Run ruff check"
 	@echo "  web-verify    Run Prisma validate/generate, tsc --noEmit, next lint, vitest, and next build"
@@ -80,19 +81,27 @@ seed-dry-run:
 		--lineage-json "$(OUT_DIR)/lineage_summary.json" \
 		--dry-run-dir "$(OUT_DIR)/pg_seed_dry_run"
 
+precision-sample:
+	$(PYTHON) -m pipeline.precision_sample \
+		--silver-db "$(OUT_DIR)/lombardia_2024.duckdb" \
+		--out-csv ".local/precision_sample.csv"
+
 lint:
 	$(RUFF) check pipeline tests
 
 test:
 	$(PYTEST)
 
+VERIFY_DB_URL := postgresql://verify:verify@localhost:5432/appalti_review_verify
+VERIFY_ENV = DATABASE_URL="$${DATABASE_URL:-$(VERIFY_DB_URL)}" DIRECT_URL="$${DIRECT_URL:-$${DATABASE_URL:-$(VERIFY_DB_URL)}}"
+
 web-verify:
-	DATABASE_URL="$${DATABASE_URL:-postgresql://verify:verify@localhost:5432/appalti_review_verify}" npx prisma validate
-	DATABASE_URL="$${DATABASE_URL:-postgresql://verify:verify@localhost:5432/appalti_review_verify}" npx prisma generate
+	$(VERIFY_ENV) npx prisma validate
+	$(VERIFY_ENV) npx prisma generate
 	npm run typecheck
 	npm run lint
 	npm test
-	DATABASE_URL="$${DATABASE_URL:-postgresql://verify:verify@localhost:5432/appalti_review_verify}" npm run build
+	$(VERIFY_ENV) npm run build
 
 verify-m1: ingest-march ingest-2024 lint
 	$(PYTEST) tests/test_pii.py tests/test_ingest_synthetic.py tests/test_snapshot_integration.py

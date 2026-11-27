@@ -11,11 +11,14 @@ import type {
 interface BuyerPatternsViewProps {
   onSelectCig: (cig: string) => void;
   onFilterQueueByBuyer: (buyerKey: string) => void;
+  /** True for sandbox / reviewer sessions: requests a distinct, never-CDN-cached URL */
+  sessionView?: boolean;
 }
 
 export function BuyerPatternsView({
   onSelectCig,
   onFilterQueueByBuyer,
+  sessionView = false,
 }: BuyerPatternsViewProps) {
   const [tab, setTab] = useState<"d1" | "d2" | "d3">("d1");
   const [flaggedOnly, setFlaggedOnly] = useState(true);
@@ -42,7 +45,8 @@ export function BuyerPatternsView({
   useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
-    fetch(`/api/buyers?${queryString}`, { cache: "no-store", signal: controller.signal })
+    const url = `/api/buyers?${queryString}${sessionView ? "&view=session" : ""}`;
+    fetch(url, { cache: "no-store", signal: controller.signal })
       .then(async (res) => ({ ok: res.ok, json: await res.json() }))
       .then(({ ok, json }) => {
         if (cancelled) return;
@@ -63,7 +67,7 @@ export function BuyerPatternsView({
       cancelled = true;
       controller.abort();
     };
-  }, [queryString]);
+  }, [queryString, sessionView]);
 
   function switchTab(next: "d1" | "d2" | "d3") {
     setTab(next);
@@ -159,6 +163,16 @@ export function BuyerPatternsView({
             <span className="font-mono">&gt;= 50%</span>.
           </div>
         )}
+
+        {tab !== "d1" &&
+          data?.privacy?.naturalPersonFlagsWithheld &&
+          data.privacy.withheldFlaggedPairs > 0 && (
+            <p className="mt-2 text-[11px] text-slate-500">
+              Privacy: {formatInt(data.privacy.withheldFlaggedPairs)} flagged pairs involving
+              pseudonymised natural-person suppliers are withheld from the public view (GDPR
+              Recital 26).
+            </p>
+          )}
 
         {/* Controls */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5 border-t border-slate-100 pt-3">

@@ -16,6 +16,7 @@ import {
   verifyReviewerPasscode,
 } from "@/lib/auth";
 import { handleApiError } from "@/lib/errors";
+import { CACHE_VARY, PRIVATE_CACHE_CONTROL } from "@/lib/http-cache";
 import { getRepository } from "@/lib/repository";
 import { readJsonBodyWithLimit } from "@/lib/request-body";
 import { AuthSessionBodySchema } from "@/lib/review-workflow";
@@ -31,7 +32,7 @@ export async function GET(request: Request) {
     scopeType: auth.scopeType,
     actorLabel: auth.actorLabel,
     passcodeConfigured: auth.passcodeConfigured,
-  });
+  }, { headers: { "Cache-Control": PRIVATE_CACHE_CONTROL, Vary: CACHE_VARY } });
 }
 
 export async function POST(request: Request) {

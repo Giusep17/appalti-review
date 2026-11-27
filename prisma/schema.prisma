@@ -1,9 +1,10 @@
 // Prisma schema for Appalti Review (Next.js + Neon Postgres)
 //
-// Analytic tables (`triage_tenders`, `flag_events`, `buyer_d1_patterns`,
-// `buyer_supplier_patterns`, `tender_winners`, `tender_variants`, `metadata_artifacts`)
-// mirror `pipeline/seed_postgres.py` (`POSTGRES_ANALYTIC_DDL`) exactly and are refreshed
-// strictly offline from PII-masked Lombardia 2024 snapshots.
+// Prisma migrations are the ONLY schema definition. Analytic tables (`triage_tenders`,
+// `flag_events`, `buyer_d1_patterns`, `buyer_supplier_patterns`, `tender_winners`,
+// `tender_variants`, `metadata_artifacts`) are refreshed strictly offline from PII-masked
+// Lombardia 2024 snapshots by `pipeline/seed_postgres.py`, which asserts these migrated
+// tables/columns exist and never runs DDL of its own.
 //
 // Transactional tables (`review_cases`, `review_events`) store gated analyst triage
 // dispositions and an append-only audit log; `seed_postgres.py` never truncates them.
@@ -13,8 +14,11 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  // Pooled connection (Neon `-pooler` host) used by the Next.js runtime on Vercel
+  url       = env("DATABASE_URL")
+  // Direct (non-pooled) connection used only by `prisma migrate` and the offline seeder
+  directUrl = env("DIRECT_URL")
 }
 
 enum ReviewStatus {
@@ -172,6 +176,9 @@ model ReviewCase {
   benignChecksJson Json          @default("[]") @map("benign_checks_json")
   notes            String        @default("")
   actorLabel       String        @map("actor_label")
+  // Snapshot + rule version the latest disposition was made against
+  snapshotId       String        @default("legacy-pre-snapshot-binding") @map("snapshot_id")
+  ruleVersion      String        @default("legacy") @map("rule_version")
   createdAt        DateTime      @default(now()) @map("created_at") @db.Timestamptz
   updatedAt        DateTime      @updatedAt @map("updated_at") @db.Timestamptz
   events           ReviewEvent[]
@@ -195,6 +202,9 @@ model ReviewEvent {
   notes            String        @default("")
   actorMode        String        @map("actor_mode")
   actorLabel       String        @map("actor_label")
+  // Immutable binding of this audit event to the data snapshot and rule version it judged
+  snapshotId       String        @default("legacy-pre-snapshot-binding") @map("snapshot_id")
+  ruleVersion      String        @default("legacy") @map("rule_version")
   createdAt        DateTime      @default(now()) @map("created_at") @db.Timestamptz
 
   @@index([cig, scopeKey, createdAt])

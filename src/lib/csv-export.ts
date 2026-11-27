@@ -1,4 +1,10 @@
-import { ANAC_LICENCE, CUP_TAG_AS_OF_DATE, HIDDEN_RULE_IDS } from "./constants";
+import { ANAC_ATTRIBUTION, ANAC_LICENCE, CUP_TAG_AS_OF_DATE, HIDDEN_RULE_IDS } from "./constants";
+
+/** Per-row CC BY-SA 4.0 attribution: licence URI, source, and indication of changes. */
+export const CSV_LICENCE_CELL =
+  `${ANAC_LICENCE} ${ANAC_ATTRIBUTION.licenceUrl} | source: ANAC BDNCP ${ANAC_ATTRIBUTION.sourceUrl}` +
+  " | modified: Lombardia 2024 non-health subset, natural persons pseudonymised, indicators added" +
+  " | derived data under CC BY-SA 4.0";
 import { assertZeroPersonalCfLeak } from "./pii-guard";
 import type { QueueTenderItem } from "./types";
 
@@ -107,7 +113,7 @@ export function buildTriageCsv(
       includeReviews ? (reviewCase?.status ?? "NEW") : "",
       includeReviews ? (reviewCase?.reasonCode ?? "") : "",
       includeReviews ? (reviewCase?.notes ?? "") : "",
-      ANAC_LICENCE,
+      CSV_LICENCE_CELL,
     ];
     lines.push(rowValues.map(sanitizeCsvCell).join(","));
   }

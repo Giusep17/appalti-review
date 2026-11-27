@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { resolveAuthFromRequest } from "@/lib/auth";
-import { handleApiError, TenderNotFoundError } from "@/lib/errors";
+import { handleApiError, PrivacyWithheldError, TenderNotFoundError } from "@/lib/errors";
+import { cacheHeadersFor } from "@/lib/http-cache";
+import { isNaturalPersonFlagged, privacyOptionsFor } from "@/lib/privacy";
 import { getRepository } from "@/lib/repository";
 import { CigSchema } from "@/lib/review-workflow";
 
@@ -20,6 +22,9 @@ export async function GET(
     if (!detail) {
       throw new TenderNotFoundError(cig);
     }
+    if (privacyOptionsFor(auth).withholdNaturalPersonFlags && isNaturalPersonFlagged(detail.tender)) {
+      throw new PrivacyWithheldError(cig);
+    }
 
     return NextResponse.json({
       ...detail,
@@ -29,7 +34,7 @@ export async function GET(
         canWrite: auth.canWrite,
         canReadReviews: auth.canReadReviews,
       },
-    });
+    }, { headers: cacheHeadersFor(auth) });
   } catch (err) {
     return handleApiError(err);
   }

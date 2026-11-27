@@ -3,6 +3,8 @@ import { resolveAuthFromRequest } from "@/lib/auth";
 import { ANAC_LICENCE } from "@/lib/constants";
 import { buildTriageCsv } from "@/lib/csv-export";
 import { handleApiError } from "@/lib/errors";
+import { cacheHeadersFor } from "@/lib/http-cache";
+import { privacyOptionsFor } from "@/lib/privacy";
 import { getRepository } from "@/lib/repository";
 import { QueueQuerySchema } from "@/lib/review-workflow";
 
@@ -36,7 +38,12 @@ export async function GET(request: Request) {
     }
 
     const repo = getRepository();
-    const rows = await repo.exportQueueRows(query, auth.scopeKey, MAX_EXPORT_ROWS);
+    const rows = await repo.exportQueueRows(
+      query,
+      auth.scopeKey,
+      MAX_EXPORT_ROWS,
+      privacyOptionsFor(auth),
+    );
     const csv = buildTriageCsv(rows, { includeReviews: auth.canReadReviews });
 
     return new NextResponse(csv, {
@@ -44,8 +51,9 @@ export async function GET(request: Request) {
       headers: {
         "Content-Type": "text/csv; charset=utf-8",
         "Content-Disposition": 'attachment; filename="appalti-review-lombardia-2024-triage.csv"',
-        "Cache-Control": "no-store",
+        ...cacheHeadersFor(auth),
         "X-Data-Licence": ANAC_LICENCE,
+        Link: '<https://creativecommons.org/licenses/by-sa/4.0/>; rel="license"',
         "X-Export-Row-Count": String(rows.length),
       },
     });

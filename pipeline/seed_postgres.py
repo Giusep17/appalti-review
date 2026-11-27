@@ -3,6 +3,7 @@
 Seeds ONLY curated, PII-masked Lombardia tables into Postgres (Neon), never touching
 the transactional analyst writeback tables (`review_cases`, `review_events`). Runs an
 automated pre-seed zero-PII gate before writing any export or opening any DB connection.
+The schema is owned by Prisma migrations; this module asserts it and never runs DDL.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import duckdb
 
@@ -116,133 +118,70 @@ SEED_TABLE_SPECS: tuple[tuple[str, str], ...] = (
     ),
 )
 
-POSTGRES_ANALYTIC_DDL = """
-CREATE TABLE IF NOT EXISTS triage_tenders (
-    cig TEXT PRIMARY KEY,
-    source_month TEXT NOT NULL,
-    proc_bucket TEXT NOT NULL,
-    tipo_scelta_contraente TEXT NOT NULL,
-    oggetto_principale_contratto TEXT NOT NULL,
-    oggetto_lotto TEXT NOT NULL,
-    cod_cpv TEXT NOT NULL,
-    cpv_division TEXT NOT NULL,
-    cpv_group TEXT NOT NULL,
-    importo_complessivo_gara DOUBLE PRECISION,
-    importo_lotto DOUBLE PRECISION,
-    importo_aggiudicazione DOUBLE PRECISION,
-    effective_value DOUBLE PRECISION NOT NULL,
-    data_pubblicazione DATE,
-    data_scadenza_offerta DATE,
-    window_days INTEGER,
-    data_aggiudicazione_definitiva DATE,
-    buyer_key TEXT NOT NULL,
-    buyer_name TEXT NOT NULL,
-    winner_count INTEGER,
-    primary_supplier_key TEXT,
-    primary_supplier_name TEXT,
-    has_natural_person_winner BOOLEAN NOT NULL,
-    is_pnrr_pnc BOOLEAN NOT NULL,
-    cup_count INTEGER NOT NULL,
-    has_single_offer_attr BOOLEAN NOT NULL,
-    c1_provenance_badge TEXT NOT NULL,
-    c1_structural_tag TEXT NOT NULL,
-    has_false_single_bid_conflict BOOLEAN NOT NULL,
-    is_near_cap_attr BOOLEAN NOT NULL,
-    d2_rotation_status TEXT NOT NULL,
-    has_repeat_supplier_attr BOOLEAN NOT NULL,
-    c3_below_30d_tier TEXT NOT NULL,
-    variant_count INTEGER NOT NULL,
-    cig_flag_count INTEGER NOT NULL,
-    pair_buyer_flag_count INTEGER NOT NULL,
-    secondary_flag_count INTEGER NOT NULL,
-    c1_cooccurrence_count INTEGER NOT NULL,
-    total_triage_signals INTEGER NOT NULL,
-    ui_rule_ids_json JSONB NOT NULL
-);
+# Prisma migrations (`prisma/migrations/`) are the single source of truth for the Postgres
+# schema. The seeder never creates or alters tables: it asserts that the migrated tables carry
+# every column it is about to COPY, and fails with an actionable message otherwise.
+METADATA_ARTIFACTS_COLUMNS: tuple[str, ...] = ("artifact_key", "payload_json", "updated_at")
+MIGRATION_HINT = "Run `npx prisma migrate deploy` (with DIRECT_URL set) before seeding."
 
-CREATE TABLE IF NOT EXISTS flag_events (
-    cig TEXT NOT NULL,
-    rule_id TEXT NOT NULL,
-    rule_scope TEXT NOT NULL,
-    ui_role TEXT NOT NULL,
-    show_in_ui BOOLEAN NOT NULL,
-    statutory_ref TEXT NOT NULL,
-    evidence_json JSONB NOT NULL,
-    benign_explanation TEXT NOT NULL,
-    PRIMARY KEY (cig, rule_id)
-);
 
-CREATE TABLE IF NOT EXISTS buyer_d1_patterns (
-    buyer_key TEXT PRIMARY KEY,
-    buyer_name TEXT NOT NULL,
-    standalone_awards INTEGER NOT NULL,
-    near_cap_90_count INTEGER NOT NULL,
-    near_cap_95_count INTEGER NOT NULL,
-    over_cap_count INTEGER NOT NULL,
-    total_standalone_value DOUBLE PRECISION NOT NULL,
-    near_cap_value DOUBLE PRECISION NOT NULL,
-    near_cap_share DOUBLE PRECISION NOT NULL,
-    ratio_vs_regional_base DOUBLE PRECISION,
-    is_buyer_bunching_flagged BOOLEAN NOT NULL
-);
+# Query parameters understood by Prisma but rejected by libpq / psycopg
+_PRISMA_ONLY_URL_PARAMS = frozenset(
+    {"schema", "pgbouncer", "connection_limit", "pool_timeout", "socket_timeout",
+     "statement_cache_size", "sslaccept"}
+)
 
-CREATE TABLE IF NOT EXISTS buyer_supplier_patterns (
-    pattern_family TEXT NOT NULL,
-    pattern_type TEXT NOT NULL,
-    buyer_key TEXT NOT NULL,
-    buyer_name TEXT NOT NULL,
-    supplier_key TEXT NOT NULL,
-    supplier_name TEXT NOT NULL,
-    supplier_is_natural_person BOOLEAN NOT NULL,
-    detail_bucket TEXT NOT NULL,
-    cig_count INTEGER NOT NULL,
-    metric_count INTEGER NOT NULL,
-    consecutive_cig_count INTEGER,
-    is_flagged BOOLEAN NOT NULL,
-    total_value DOUBLE PRECISION NOT NULL,
-    spend_share DOUBLE PRECISION,
-    cigs_json JSONB NOT NULL,
-    flagged_cigs_json JSONB NOT NULL,
-    PRIMARY KEY (pattern_family, pattern_type, buyer_key, supplier_key, detail_bucket)
-);
 
-CREATE TABLE IF NOT EXISTS tender_winners (
-    id SERIAL PRIMARY KEY,
-    cig TEXT NOT NULL,
-    id_aggiudicazione TEXT NOT NULL,
-    supplier_key TEXT NOT NULL,
-    supplier_cf_class TEXT NOT NULL,
-    is_natural_person BOOLEAN NOT NULL,
-    supplier_name TEXT NOT NULL,
-    ruolo TEXT NOT NULL,
-    tipo_soggetto TEXT NOT NULL
-);
+def to_libpq_url(url: str) -> str:
+    """Drop Prisma-only query parameters (mapping `schema=` to a libpq search_path option)."""
+    parts = urlsplit(url)
+    kept: list[tuple[str, str]] = []
+    schema: str | None = None
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        if key == "schema":
+            schema = value
+        elif key not in _PRISMA_ONLY_URL_PARAMS:
+            kept.append((key, value))
+    if schema and schema != "public" and not any(k == "options" for k, _ in kept):
+        kept.append(("options", f"-csearch_path={schema}"))
+    return urlunsplit(parts._replace(query=urlencode(kept)))
 
-CREATE TABLE IF NOT EXISTS tender_variants (
-    id SERIAL PRIMARY KEY,
-    cig TEXT NOT NULL,
-    id_aggiudicazione TEXT NOT NULL,
-    variant_key TEXT NOT NULL,
-    cod_motivo_variante TEXT NOT NULL,
-    motivo_variante TEXT NOT NULL,
-    data_approvazione_variante DATE,
-    data_atto_aggiuntivo DATE
-);
 
-CREATE TABLE IF NOT EXISTS metadata_artifacts (
-    artifact_key TEXT PRIMARY KEY,
-    payload_json JSONB NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+def build_snapshot_binding(manifest: dict[str, Any], rule_summary: dict[str, Any]) -> dict[str, str]:
+    """Stable identifiers that review dispositions are bound to (see prisma ReviewEvent)."""
+    months = manifest.get("months_loaded") or []
+    region = str(manifest.get("region", "")).replace("SEZIONE REGIONALE ", "").strip().lower() or "region"
+    span = f"{months[0]}..{months[-1]}" if months else "unknown"
+    snapshot_id = f"{region}-{span}@{manifest.get('built_utc', 'unknown')}"
+    rule_version = (
+        f"rules-v{rule_summary.get('schema_version', 'unknown')}@{rule_summary.get('evaluated_utc', 'unknown')}"
+    )
+    return {"snapshot_id": snapshot_id, "rule_version": rule_version}
 
-CREATE INDEX IF NOT EXISTS idx_triage_queue_rank
-    ON triage_tenders (total_triage_signals DESC, secondary_flag_count DESC, effective_value DESC, cig ASC);
-CREATE INDEX IF NOT EXISTS idx_triage_bucket ON triage_tenders (proc_bucket);
-CREATE INDEX IF NOT EXISTS idx_triage_buyer ON triage_tenders (buyer_key);
-CREATE INDEX IF NOT EXISTS idx_flag_events_rule ON flag_events (rule_id);
-CREATE INDEX IF NOT EXISTS idx_winners_cig ON tender_winners (cig);
-CREATE INDEX IF NOT EXISTS idx_variants_cig ON tender_variants (cig);
-"""
+
+def assert_postgres_schema(cur: Any, expected: dict[str, list[str]]) -> None:
+    """Fail unless every target table exists with (at least) the columns the seed will COPY."""
+    cur.execute(
+        """
+        SELECT table_name, column_name
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+        """
+    )
+    present: dict[str, set[str]] = {}
+    for table_name, column_name in cur.fetchall():
+        present.setdefault(table_name, set()).add(column_name)
+
+    problems: list[str] = []
+    for table, columns in expected.items():
+        if table not in present:
+            problems.append(f"missing table {table}")
+            continue
+        missing = [c for c in columns if c not in present[table]]
+        if missing:
+            problems.append(f"{table} missing columns {missing}")
+    if problems:
+        raise RuntimeError("Postgres schema drift: " + "; ".join(problems) + ". " + MIGRATION_HINT)
 
 
 def verify_pre_seed_pii_gate(con: duckdb.DuckDBPyConnection) -> None:
@@ -304,9 +243,12 @@ def export_seed_bundle(
 
     con.close()
 
+    manifest_payload = json.loads(manifest_json.read_text(encoding="utf-8"))
+    rule_summary_payload = json.loads(rule_summary_json.read_text(encoding="utf-8"))
     artifacts = {
-        "snapshot_manifest": json.loads(manifest_json.read_text(encoding="utf-8")),
-        "rule_summary": json.loads(rule_summary_json.read_text(encoding="utf-8")),
+        "snapshot_manifest": manifest_payload,
+        "rule_summary": rule_summary_payload,
+        "snapshot_binding": build_snapshot_binding(manifest_payload, rule_summary_payload),
     }
     if lineage_json is not None and lineage_json.exists():
         artifacts["lineage_summary"] = json.loads(lineage_json.read_text(encoding="utf-8"))
@@ -336,19 +278,27 @@ def seed_postgres(
     duck = duckdb.connect(str(silver_db), read_only=True)
     verify_pre_seed_pii_gate(duck)
 
+    # Materialize every seed query first so the schema assertion knows the exact COPY columns
+    seed_rows: list[tuple[str, list[str], list[tuple[Any, ...]]]] = []
+    for tbl_name, query in SEED_TABLE_SPECS:
+        res = duck.execute(query)
+        seed_rows.append((tbl_name, [d[0] for d in res.description], res.fetchall()))
+    expected_schema = {tbl: cols for tbl, cols, _ in seed_rows}
+    expected_schema["metadata_artifacts"] = list(METADATA_ARTIFACTS_COLUMNS)
+
+    manifest_payload = json.loads(manifest_json.read_text(encoding="utf-8"))
+    rule_summary_payload = json.loads(rule_summary_json.read_text(encoding="utf-8"))
+
     counts: dict[str, int] = {}
-    with psycopg.connect(database_url, autocommit=False) as pg:
+    with psycopg.connect(to_libpq_url(database_url), autocommit=False) as pg:
         with pg.cursor() as cur:
-            cur.execute(POSTGRES_ANALYTIC_DDL)
+            assert_postgres_schema(cur, expected_schema)
 
             # Truncate ONLY analytic tables; never touch review_cases / review_events
             for tbl_name, _ in reversed(SEED_TABLE_SPECS):
                 cur.execute(f"TRUNCATE TABLE {tbl_name} RESTART IDENTITY")
 
-            for tbl_name, query in SEED_TABLE_SPECS:
-                res = duck.execute(query)
-                cols = [d[0] for d in res.description]
-                rows = res.fetchall()
+            for tbl_name, cols, rows in seed_rows:
                 buf = io.StringIO()
                 writer = csv.writer(buf)
                 null_sentinel = "__APPALTI_NULL__"
@@ -363,8 +313,9 @@ def seed_postgres(
                 counts[tbl_name] = len(rows)
 
             artifacts: list[tuple[str, Any]] = [
-                ("snapshot_manifest", json.loads(manifest_json.read_text(encoding="utf-8"))),
-                ("rule_summary", json.loads(rule_summary_json.read_text(encoding="utf-8"))),
+                ("snapshot_manifest", manifest_payload),
+                ("rule_summary", rule_summary_payload),
+                ("snapshot_binding", build_snapshot_binding(manifest_payload, rule_summary_payload)),
             ]
             if lineage_json is not None and lineage_json.exists():
                 artifacts.append(("lineage_summary", json.loads(lineage_json.read_text(encoding="utf-8"))))
@@ -407,9 +358,14 @@ def main() -> None:
         print(f"Dry-run seed bundle exported to {args.dry_run_dir}: {counts}")
         return
 
-    db_url = args.database_url or os.environ.get("DATABASE_URL", "").strip()
+    # Prefer the direct (non-pooled) owner connection: COPY + TRUNCATE are migration-class work
+    db_url = (
+        args.database_url
+        or os.environ.get("DIRECT_URL", "").strip()
+        or os.environ.get("DATABASE_URL", "").strip()
+    )
     if not db_url:
-        raise RuntimeError("Provide --database-url, set DATABASE_URL, or pass --dry-run-dir")
+        raise RuntimeError("Provide --database-url, set DIRECT_URL / DATABASE_URL, or pass --dry-run-dir")
     counts = seed_postgres(
         silver_db=args.silver_db,
         database_url=db_url,

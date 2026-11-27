@@ -120,6 +120,8 @@ function buildQueryParams(filters: QueueFilterState, canReadReviews: boolean): U
   if (filters.pnrrOnly) params.set("pnrrOnly", "true");
   params.set("page", String(filters.page));
   params.set("pageSize", "25");
+  // Session responses carry review overlays: request a distinct, never-CDN-cached URL
+  if (canReadReviews) params.set("view", "session");
   return params;
 }
 
@@ -368,6 +370,14 @@ export function TriageQueueView({
               : "Loading…"}
           </div>
         </div>
+        {data?.privacy?.naturalPersonFlagsWithheld && data.privacy.withheldFlaggedTenders > 0 && (
+          <p className="mt-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] text-slate-600">
+            Privacy: {formatInt(data.privacy.withheldFlaggedTenders)} flagged tenders awarded to
+            pseudonymised natural persons (sole traders, professionals) are withheld from this
+            public view (GDPR Recital 26: pseudonymised data remains personal data). Official
+            reviewers can access them.
+          </p>
+        )}
       </section>
 
       {/* Queue Table */}

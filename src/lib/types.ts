@@ -1,3 +1,4 @@
+import type { PrivacyOptions, PrivacySummaryDto } from "./privacy";
 import type { AuthMode, ScopeType } from "./auth";
 import type { D2RotationStatus } from "./constants";
 import type {
@@ -18,6 +19,9 @@ export interface ReviewCaseDto {
   benignChecks: BenignCheckId[];
   notes: string;
   actorLabel: string;
+  /** Snapshot / rule version of the latest disposition (absent on legacy rows in mocks) */
+  snapshotId?: string;
+  ruleVersion?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -34,6 +38,9 @@ export interface ReviewEventDto {
   notes: string;
   actorMode: string;
   actorLabel: string;
+  /** Data snapshot and rule version this audit event judged */
+  snapshotId?: string;
+  ruleVersion?: string;
   createdAt: string;
 }
 
@@ -168,6 +175,7 @@ export interface QueueResponsePayload {
     cupTagAsOfDate: string;
     c2HiddenFromUi: true;
   };
+  privacy: PrivacySummaryDto;
 }
 
 export interface TenderDetailPayload {
@@ -198,6 +206,7 @@ export interface BuyersResponsePayload {
   totalPages: number;
   d1Items?: BuyerD1PatternDto[];
   pairItems?: BuyerSupplierPatternDto[];
+  privacy?: PrivacySummaryDto;
 }
 
 export interface LineageResponsePayload {
@@ -207,6 +216,8 @@ export interface LineageResponsePayload {
   snapshotManifest: Record<string, unknown> | null;
   ruleSummary: Record<string, unknown> | null;
   lineageSummary: Record<string, unknown> | null;
+  snapshotBinding?: { snapshot_id: string; rule_version: string } | null;
+  privacy?: PrivacySummaryDto;
 }
 
 export interface ReviewTransitionResult {
@@ -219,9 +230,12 @@ export interface AppaltiRepository {
   queryQueue(
     query: QueueQuery,
     scopeKey: string | null,
+    privacy?: PrivacyOptions,
   ): Promise<{ items: QueueTenderItem[]; total: number }>;
   getTenderDetail(cig: string, scopeKey: string | null): Promise<TenderDetailPayload | null>;
-  queryBuyers(query: BuyersQuery): Promise<BuyersResponsePayload>;
+  queryBuyers(query: BuyersQuery, privacy?: PrivacyOptions): Promise<BuyersResponsePayload>;
+  /** Counts of rows withheld from non-reviewer views (static per snapshot). */
+  getPrivacySummary(): Promise<{ withheldFlaggedTenders: number; withheldFlaggedPairs: number }>;
   getLineage(): Promise<LineageResponsePayload>;
   listReviews(
     query: ReviewsQuery,
@@ -238,5 +252,6 @@ export interface AppaltiRepository {
     query: QueueQuery,
     scopeKey: string | null,
     maxRows: number,
+    privacy?: PrivacyOptions,
   ): Promise<QueueTenderItem[]>;
 }

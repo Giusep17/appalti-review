@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { resolveAuthFromRequest } from "@/lib/auth";
 import { handleApiError } from "@/lib/errors";
+import { CACHE_VARY, PRIVATE_CACHE_CONTROL } from "@/lib/http-cache";
 import { getRepository } from "@/lib/repository";
 import { readJsonBodyWithLimit } from "@/lib/request-body";
 import {
@@ -33,7 +34,7 @@ export async function GET(request: Request) {
         canWrite: auth.canWrite,
         canReadReviews: auth.canReadReviews,
       },
-    });
+    }, { headers: { "Cache-Control": PRIVATE_CACHE_CONTROL, Vary: CACHE_VARY } });
   } catch (err) {
     return handleApiError(err);
   }

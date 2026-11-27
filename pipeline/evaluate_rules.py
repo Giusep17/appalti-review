@@ -2109,10 +2109,11 @@ def main() -> None:
         f"Evaluated {args.silver_db.name}: tenders={s['totals']['tenders']}, "
         f"D1_near90={s['D1_threshold_bunching']['near_cap_90_cigs']} "
         f"(buyers={s['D1_threshold_bunching']['buyers_flagged']}), "
-        f"D2A_consec={d2a['flagged_cigs']}/{d2a['denominator_evaluable_cigs']}eval "
+        f"D2A_rotation={d2a['flagged_cigs']}/{d2a['denominator_evaluable_cigs']}eval "
         f"({d2a['rate_on_evaluable_pct']}%, not_eval={d2a['not_evaluable_cigs']}), "
-        f"D2B_consec={d2b['flagged_cigs']}/{d2b['denominator_evaluable_cigs']}eval "
-        f"({d2b['rate_on_evaluable_pct']}%), "
+        f"D2A_split={d2a['split']['flagged_lead_cigs']}, "
+        f"D2B_rotation={d2b['flagged_cigs']}/{d2b['denominator_evaluable_cigs']}eval "
+        f"({d2b['rate_on_evaluable_pct']}%), D2B_split={d2b['split']['flagged_lead_cigs']}, "
         f"D3={s['D3_concentration']['flagged_cigs']}, "
         f"C1_part1={s['C1_single_offer_attribute']['part_offers_eq1']} "
         f"(false_noff1={s['C1_single_offer_attribute']['noff1_contradicted_by_part_offers']}), "
@@ -2120,7 +2121,9 @@ def main() -> None:
         f"C3_procs={c3['below_30d_reference_procedures']}/{c3['positive_above_eu_procedures']} "
         f"(S={c3['tier_strong_lt15_procedures']}/M={c3['tier_moderate_15_24_procedures']}/W={c3['tier_weak_25_29_procedures']}) / "
         f"dec={c3['decile_le_p10_procedures']}, "
-        f"E1={s['E1_post_award_variants']['variant_cigs']}"
+        f"E1={s['E1_post_award_variants']['variant_cigs']} "
+        f"(multi={s['E1_post_award_variants']['multi_variant_cigs']}), "
+        f"queue_ge2={s['triage_queue_cooccurrence']['eq2_signals'] + s['triage_queue_cooccurrence']['ge3_signals']}"
     )
 
 

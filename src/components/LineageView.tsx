@@ -135,8 +135,20 @@ export function LineageView() {
           <p className="mt-1 text-[11px] leading-relaxed text-emerald-900">
             HMAC-SHA256 pseudonyms computed strictly offline (salt never shipped to Vercel).{" "}
             {formatInt(Number(piiMasking.tenders_freetext_redacted ?? 0))} free-text tenders
-            scrubbed; 0 unmasked CFs.
+            scrubbed; 0 unmasked CFs. Contracting authorities are never masked by name heuristics.
           </p>
+          {data.privacy && (
+            <p className="mt-1 text-[11px] leading-relaxed text-emerald-900">
+              Public view withholds {formatInt(data.privacy.withheldFlaggedTenders)} flagged tenders
+              and {formatInt(data.privacy.withheldFlaggedPairs)} flagged pairs won by pseudonymised
+              natural persons (GDPR Recital 26).
+            </p>
+          )}
+          {data.snapshotBinding && (
+            <p className="mt-1 break-all font-mono text-[10px] text-emerald-800">
+              Reviews bound to {data.snapshotBinding.snapshot_id} · {data.snapshotBinding.rule_version}
+            </p>
+          )}
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">

@@ -5,6 +5,7 @@ import {
   CUP_TAG_AS_OF_DATE,
   DEFAULT_D1_REGIONAL_BASE_RATE_PCT,
   HIDDEN_RULE_IDS,
+  MAX_SANDBOX_EVENTS_GLOBAL,
   MAX_SANDBOX_EVENTS_PER_SCOPE,
   SANDBOX_RETENTION_DAYS,
   type D2RotationStatus,
@@ -18,6 +19,7 @@ import {
   TransitionConflictError,
 } from "./errors";
 import { getPrismaClient } from "./prisma";
+import { NO_PRIVACY_WITHHOLDING, type PrivacyOptions } from "./privacy";
 import {
   ALLOWED_TRANSITIONS,
   BENIGN_CHECK_IDS,
@@ -46,6 +48,22 @@ import type {
 } from "./types";
 
 const BENIGN_CHECK_SET = new Set<string>(BENIGN_CHECK_IDS);
+
+/** Serializes sandbox writes so the per-session and global quotas cannot be raced past. */
+const SANDBOX_QUOTA_LOCK_SQL = "SELECT 1 AS locked FROM pg_advisory_xact_lock(7243001)";
+const STATIC_CACHE_TTL_MS = 10 * 60 * 1000;
+
+export interface SnapshotBinding {
+  snapshotId: string;
+  ruleVersion: string;
+}
+const UNKNOWN_BINDING: SnapshotBinding = { snapshotId: "unknown-snapshot", ruleVersion: "unknown-rules" };
+
+/** Tenders won by a pseudonymised natural person that carry any flag (primary or secondary). */
+const NATURAL_PERSON_FLAGGED_WHERE: Prisma.TriageTenderWhereInput = {
+  hasNaturalPersonWinner: true,
+  OR: [{ totalTriageSignals: { gt: 0 } }, { secondaryFlagCount: { gt: 0 } }],
+};
 
 function formatDateOnly(val: Date | null): string | null {
   if (!val) return null;
@@ -77,6 +95,8 @@ function mapReviewCase(row: {
   benignChecksJson: unknown;
   notes: string;
   actorLabel: string;
+  snapshotId?: string;
+  ruleVersion?: string;
   createdAt: Date;
   updatedAt: Date;
 }): ReviewCaseDto {
@@ -89,6 +109,8 @@ function mapReviewCase(row: {
     benignChecks: asBenignCheckIds(row.benignChecksJson),
     notes: row.notes,
     actorLabel: row.actorLabel,
+    snapshotId: row.snapshotId,
+    ruleVersion: row.ruleVersion,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -106,6 +128,8 @@ function mapReviewEvent(row: {
   notes: string;
   actorMode: string;
   actorLabel: string;
+  snapshotId?: string;
+  ruleVersion?: string;
   createdAt: Date;
 }): ReviewEventDto {
   return {
@@ -120,6 +144,8 @@ function mapReviewEvent(row: {
     notes: row.notes,
     actorMode: row.actorMode,
     actorLabel: row.actorLabel,
+    snapshotId: row.snapshotId,
+    ruleVersion: row.ruleVersion,
     createdAt: row.createdAt.toISOString(),
   };
 }
@@ -215,7 +241,51 @@ function mapQueueTender(
 }
 
 export class PrismaAppaltiRepository implements AppaltiRepository {
+  private privacySummaryCache: {
+    at: number;
+    value: { withheldFlaggedTenders: number; withheldFlaggedPairs: number };
+  } | null = null;
+  private snapshotBindingCache: { at: number; value: SnapshotBinding } | null = null;
+
   constructor(private readonly prisma: PrismaClient) {}
+
+  async getPrivacySummary(): Promise<{ withheldFlaggedTenders: number; withheldFlaggedPairs: number }> {
+    const now = Date.now();
+    if (this.privacySummaryCache && now - this.privacySummaryCache.at < STATIC_CACHE_TTL_MS) {
+      return this.privacySummaryCache.value;
+    }
+    const [withheldFlaggedTenders, withheldFlaggedPairs] = await Promise.all([
+      this.prisma.triageTender.count({ where: NATURAL_PERSON_FLAGGED_WHERE }),
+      this.prisma.buyerSupplierPattern.count({
+        where: { supplierIsNaturalPerson: true, isFlagged: true },
+      }),
+    ]);
+    const value = { withheldFlaggedTenders, withheldFlaggedPairs };
+    this.privacySummaryCache = { at: now, value };
+    return value;
+  }
+
+  /** Snapshot + rule version written by the seeder; never blocks a review write. */
+  async getSnapshotBinding(): Promise<SnapshotBinding> {
+    const now = Date.now();
+    if (this.snapshotBindingCache && now - this.snapshotBindingCache.at < STATIC_CACHE_TTL_MS) {
+      return this.snapshotBindingCache.value;
+    }
+    let value = UNKNOWN_BINDING;
+    try {
+      const artifact = await this.prisma.metadataArtifact.findUnique({
+        where: { artifactKey: "snapshot_binding" },
+      });
+      const payload = asRecord(artifact?.payloadJson);
+      if (typeof payload.snapshot_id === "string" && typeof payload.rule_version === "string") {
+        value = { snapshotId: payload.snapshot_id, ruleVersion: payload.rule_version };
+      }
+    } catch {
+      value = UNKNOWN_BINDING;
+    }
+    this.snapshotBindingCache = { at: now, value };
+    return value;
+  }
 
   async healthCheck(): Promise<{ ok: boolean; tenderCount: number; artifactCount: number }> {
     const [tenderCount, artifactCount] = await Promise.all([
@@ -228,8 +298,13 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
   private async buildQueueWhere(
     query: QueueQuery,
     scopeKey: string | null,
+    privacy: PrivacyOptions = NO_PRIVACY_WITHHOLDING,
   ): Promise<Prisma.TriageTenderWhereInput> {
     const andClauses: Prisma.TriageTenderWhereInput[] = [];
+
+    if (privacy.withholdNaturalPersonFlags) {
+      andClauses.push({ NOT: NATURAL_PERSON_FLAGGED_WHERE });
+    }
 
     if (query.cohort !== "ALL") {
       andClauses.push({ procBucket: query.cohort });
@@ -355,8 +430,9 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
   async queryQueue(
     query: QueueQuery,
     scopeKey: string | null,
+    privacy: PrivacyOptions = NO_PRIVACY_WITHHOLDING,
   ): Promise<{ items: QueueTenderItem[]; total: number }> {
-    const where = await this.buildQueueWhere(query, scopeKey);
+    const where = await this.buildQueueWhere(query, scopeKey, privacy);
     const skip = (query.page - 1) * query.pageSize;
 
     const [rows, total] = await Promise.all([
@@ -388,8 +464,9 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
     query: QueueQuery,
     scopeKey: string | null,
     maxRows: number,
+    privacy: PrivacyOptions = NO_PRIVACY_WITHHOLDING,
   ): Promise<QueueTenderItem[]> {
-    const where = await this.buildQueueWhere(query, scopeKey);
+    const where = await this.buildQueueWhere(query, scopeKey, privacy);
     const rows = await this.prisma.triageTender.findMany({
       where,
       orderBy: this.getQueueOrderBy(),
@@ -577,7 +654,10 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
     };
   }
 
-  async queryBuyers(query: BuyersQuery): Promise<BuyersResponsePayload> {
+  async queryBuyers(
+    query: BuyersQuery,
+    privacy: PrivacyOptions = NO_PRIVACY_WITHHOLDING,
+  ): Promise<BuyersResponsePayload> {
     const d1Rates = await this.getD1RegionalRates();
     const skip = (query.page - 1) * query.pageSize;
 
@@ -622,6 +702,9 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
 
     const patternFamily = query.tab === "d2" ? "D2" : "D3";
     const where: Prisma.BuyerSupplierPatternWhereInput = { patternFamily };
+    if (privacy.withholdNaturalPersonFlags) {
+      where.NOT = { supplierIsNaturalPerson: true, isFlagged: true };
+    }
     if (query.tab === "d2") {
       if (query.flaggedOnly) {
         where.isFlagged = true;
@@ -692,10 +775,13 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
   async getLineage(): Promise<LineageResponsePayload> {
     const artifacts = await this.prisma.metadataArtifact.findMany({
       where: {
-        artifactKey: { in: ["snapshot_manifest", "rule_summary", "lineage_summary"] },
+        artifactKey: {
+          in: ["snapshot_manifest", "rule_summary", "lineage_summary", "snapshot_binding"],
+        },
       },
     });
     const byKey = new Map(artifacts.map((a) => [a.artifactKey, asRecord(a.payloadJson)]));
+    const binding = byKey.get("snapshot_binding");
 
     return {
       licence: ANAC_LICENCE,
@@ -704,6 +790,10 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
       snapshotManifest: byKey.get("snapshot_manifest") ?? null,
       ruleSummary: byKey.get("rule_summary") ?? null,
       lineageSummary: byKey.get("lineage_summary") ?? null,
+      snapshotBinding:
+        binding && typeof binding.snapshot_id === "string" && typeof binding.rule_version === "string"
+          ? { snapshot_id: binding.snapshot_id, rule_version: binding.rule_version }
+          : null,
     };
   }
 
@@ -760,12 +850,29 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
       throw new TenderNotFoundError(input.cig);
     }
 
+    const binding = await this.getSnapshotBinding();
+
+    if (actorMode === "SANDBOX") {
+      // Global ceiling across all sandbox sessions: purge expired rows opportunistically first
+      const globalCount = await this.prisma.reviewEvent.count({
+        where: { scopeKey: { startsWith: "sandbox_" } },
+      });
+      if (globalCount >= MAX_SANDBOX_EVENTS_GLOBAL) {
+        await this.purgeExpiredSandboxData();
+      }
+    }
+
     try {
       return await this.prisma.$transaction(async (tx) => {
         if (actorMode === "SANDBOX") {
-          const eventCount = await tx.reviewEvent.count({
-            where: { scopeKey },
-          });
+          await tx.$queryRawUnsafe(SANDBOX_QUOTA_LOCK_SQL);
+          const [eventCount, globalCount] = await Promise.all([
+            tx.reviewEvent.count({ where: { scopeKey } }),
+            tx.reviewEvent.count({ where: { scopeKey: { startsWith: "sandbox_" } } }),
+          ]);
+          if (globalCount >= MAX_SANDBOX_EVENTS_GLOBAL) {
+            throw new SandboxQuotaError(MAX_SANDBOX_EVENTS_GLOBAL, "GLOBAL");
+          }
           if (eventCount >= MAX_SANDBOX_EVENTS_PER_SCOPE) {
             throw new SandboxQuotaError(MAX_SANDBOX_EVENTS_PER_SCOPE);
           }
@@ -814,6 +921,8 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
               benignChecksJson: input.benignChecks,
               notes: input.notes,
               actorLabel,
+              snapshotId: binding.snapshotId,
+              ruleVersion: binding.ruleVersion,
             },
           });
           if (cas.count === 0) {
@@ -832,6 +941,8 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
               benignChecksJson: input.benignChecks,
               notes: input.notes,
               actorLabel,
+              snapshotId: binding.snapshotId,
+              ruleVersion: binding.ruleVersion,
             },
           });
         }
@@ -848,6 +959,8 @@ export class PrismaAppaltiRepository implements AppaltiRepository {
             notes: input.notes,
             actorMode,
             actorLabel,
+            snapshotId: binding.snapshotId,
+            ruleVersion: binding.ruleVersion,
           },
         });
 

@@ -43,6 +43,8 @@ Single-offer competitive tenders (`C1`, `47.5%` base rate), isolated near-cap di
 
 ## 3. Direct-Award Indicators (`DIRECT_STANDALONE`)
 
+<a id="rule-d1"></a>
+
 ### Flag D1 — Threshold Bunching Just Below Art. 50 Caps (Buyer-Level Pattern)
 - **Legal basis:** **Art. 50, c. 1, lett. a) & b)** and **Art. 14** (*divieto di frazionamento artificioso*), D.Lgs. 36/2023. Statutory direct-award ceilings on estimated value (`importo_lotto`): **`€140,000`** (`SERVIZI` / `FORNITURE`) and **`€150,000`** (`LAVORI`).
 - **Rule definition:**
@@ -59,6 +61,8 @@ Single-offer competitive tenders (`C1`, `47.5%` base rate), isolated near-cap di
 - **Primary benign explanation:** Legitimate single-operator framework ceilings intentionally sized to the statutory direct-award maximum, or annual budget scoping designed to stay within fast-track direct procedures without artificially splitting an indivisible requirement.
 
 ---
+
+<a id="rule-d2"></a>
 
 ### Flag D2 — Same-Supplier Direct Awards: D2-SPLIT (`<= 7d`) vs D2-ROTATION (`> 30d`)
 - **Why two rules:** the former single "consecutive" rule mixed two different legal questions. On full-year 2024 D2-A data, `1,064 / 1,960` (`54%`) of "consecutive" re-awards came within `7` days of the previous award (`736` on the same day) — that is not an outgoing contractor being re-awarded a later contract, it is several concurrent orders. D2 now splits by the gap to the previous same-supplier award in the same buyer × category sequence:
@@ -81,6 +85,8 @@ Single-offer competitive tenders (`C1`, `47.5%` base rate), isolated near-cap di
 
 ---
 
+<a id="rule-d3"></a>
+
 ### Flag D3 — Buyer–Supplier Concentration Share (Direct Awards)
 - **Legal basis:** Supports **Art. 49** (rotation) and **Arts. 1–3** (market access / competition), D.Lgs. 36/2023.
 - **Rule definition:** Within `DIRECT_STANDALONE` (`importo_lotto > 0`, split evenly across multi-winner rows), flag `(buyer_key, supplier_key)` when buyer has `>= 3` awards, pair has `>= 2` awards, `spend_share >= 50%`, and `pair_spend >= €20,000`. Over 12 months, single-month lumpiness disappears and D3 narrows sharply to **`83 / 1,907` (`4.35%`)** eligible buyers (`64 / 1,739` at `>= 5` awards) covering **`204 / 53,000` (`0.38%`)** CIGs.
@@ -93,6 +99,8 @@ Single-offer competitive tenders (`C1`, `47.5%` base rate), isolated near-cap di
 ---
 
 ## 4. Competitive-Procedure Indicators (`COMPETITIVE`)
+
+<a id="rule-c1"></a>
 
 ### Flag C1 — Single Offer Received (Flipped Source of Truth; Base-Rate Attribute)
 - **Legal basis:** **Arts. 1 & 3**, **Arts. 70–76** D.Lgs. 36/2023; EU Single Market Scoreboard single-bidder indicator.
@@ -114,12 +122,16 @@ Single-offer competitive tenders (`C1`, `47.5%` base rate), isolated near-cap di
 
 ---
 
+<a id="rule-c2"></a>
+
 ### Flag C2 — All-But-One Excluded (`numero_offerte_escluse` — Hidden in UI)
 - **Legal basis:** **Arts. 94–98**, **Art. 101**, and **Art. 110**, D.Lgs. 36/2023.
 - **Rule definition:** Awarded `COMPETITIVE` CIGs with `numero_offerte_escluse >= 1 AND numero_offerte_ammesse = 1`. Evaluated offline only (`show_in_ui = false`). Across all **`5,934`** full-year 2024 Lombardia competitive awards, `numero_offerte_escluse` is non-null on only **`12` (`0.20%`)** and **`>= 1` on `0` (`0.00%`)** — confirming hiding C2 from the UI. Naive `n_off > n_amm` inference is forbidden because multi-firm RTIs/frameworks confound it (e.g., `B0AD952C72`, `B06D5A188A`).
 - **Primary benign explanation:** Mandatory automatic exclusions under Arts. 94–95 (expired DURC/tax arrears, missing bid bond, non-compliant mandatory technical specs, or failed Art. 110 anomaly justification).
 
 ---
+
+<a id="rule-c3"></a>
 
 ### Flag C3 — Short Bidding Window (`PROCEDURA APERTA` & `PROCEDURA RISTRETTA` ONLY, Procedure-Level)
 - **Legal basis & scoring unit:** **Arts. 14 & 71–72**, D.Lgs. 36/2023 & **Reg. UE 2023/2495** (`€5.538M` works; `€221k` ordinary sub-central services/supplies; `€443k` special sectors). Because bidding windows are procedure-level attributes and multi-lot procedures aggregate toward EU thresholds (Art. 14), **C3 is scored ONCE per procedure keyed on `(buyer_key, COALESCE(NULLIF(numero_gara, ''), cig))`** (preventing both multi-lot duplication — e.g. a 14-lot procedure puts 1 item in the queue, not 14 — and cross-buyer collisions where 5 `numero_gara` strings are reused by distinct buyers). The EU threshold is evaluated on **`GREATEST(importo_complessivo_gara, importo_lotto)`**, and all lot CIGs are listed in `evidence_json` (sibling lots receive a non-escalating `C3_PROCEDURE_LOT_REF` reference attribute). For the **`4`** procedures whose lots have differing positive windows, C3 evaluates the **shortest** positive window and records `[window_days_min, window_days_max]`. Negotiated procedures without prior publication (`12–15d` normal) are **strictly excluded**.
@@ -139,6 +151,8 @@ Single-offer competitive tenders (`C1`, `47.5%` base rate), isolated near-cap di
 ---
 
 ## 5. Execution Indicator (All Cohorts, Frozen Jan 2026 Base)
+
+<a id="rule-e1"></a>
 
 ### Flag E1 — Post-Award Contract Variants (`varianti_csv.csv`, as-of `2026-01-21`)
 - **Legal basis:** **Art. 120, D.Lgs. 36/2023** (and **Art. 106, D.Lgs. 50/2016** for legacy framework call-offs).

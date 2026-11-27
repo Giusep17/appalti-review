@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { resolveAuthFromRequest } from "@/lib/auth";
 import { ANALYTIC_CUTOFF_LABEL, ANAC_LICENCE, CUP_TAG_AS_OF_DATE } from "@/lib/constants";
 import { handleApiError } from "@/lib/errors";
+import { cacheHeadersFor } from "@/lib/http-cache";
+import { privacyOptionsFor } from "@/lib/privacy";
 import { getRepository } from "@/lib/repository";
 import { QueueQuerySchema } from "@/lib/review-workflow";
 import type { QueueResponsePayload } from "@/lib/types";
@@ -34,7 +36,11 @@ export async function GET(request: Request) {
     }
 
     const repo = getRepository();
-    const { items, total } = await repo.queryQueue(query, auth.scopeKey);
+    const privacy = privacyOptionsFor(auth);
+    const [{ items, total }, withheld] = await Promise.all([
+      repo.queryQueue(query, auth.scopeKey, privacy),
+      repo.getPrivacySummary(),
+    ]);
 
     const payload: QueueResponsePayload = {
       items,
@@ -54,8 +60,9 @@ export async function GET(request: Request) {
         cupTagAsOfDate: CUP_TAG_AS_OF_DATE,
         c2HiddenFromUi: true,
       },
+      privacy: { naturalPersonFlagsWithheld: privacy.withholdNaturalPersonFlags, ...withheld },
     };
-    return NextResponse.json(payload);
+    return NextResponse.json(payload, { headers: cacheHeadersFor(auth) });
   } catch (err) {
     return handleApiError(err);
   }

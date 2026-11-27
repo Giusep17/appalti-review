@@ -59,12 +59,27 @@ export class PayloadTooLargeError extends Error {
 
 export class SandboxQuotaError extends Error {
   readonly maxEvents: number;
-  constructor(maxEvents: number) {
+  readonly quotaScope: "SESSION" | "GLOBAL";
+  constructor(maxEvents: number, quotaScope: "SESSION" | "GLOBAL" = "SESSION") {
     super(
-      `Sandbox session reached its limit of ${maxEvents} audit events. Start a new sandbox session or use reviewer passcode mode.`,
+      quotaScope === "GLOBAL"
+        ? `The public sandbox is full (${maxEvents} audit events across all sandbox sessions). Sandbox rows expire after 7 days; please try again later.`
+        : `Sandbox session reached its limit of ${maxEvents} audit events. Start a new sandbox session or use reviewer passcode mode.`,
     );
     this.name = "SandboxQuotaError";
     this.maxEvents = maxEvents;
+    this.quotaScope = quotaScope;
+  }
+}
+
+export class PrivacyWithheldError extends Error {
+  readonly cig: string;
+  constructor(cig: string) {
+    super(
+      `Indicators for tender ${cig} are withheld from the public view because it was awarded to a pseudonymised natural person (GDPR Recital 26). Official reviewers can access it.`,
+    );
+    this.name = "PrivacyWithheldError";
+    this.cig = cig;
   }
 }
 
@@ -92,11 +107,18 @@ export function handleApiError(err: unknown): NextResponse {
   if (err instanceof SandboxQuotaError) {
     return NextResponse.json(
       {
-        error: "SANDBOX_QUOTA_EXCEEDED",
+        error: err.quotaScope === "GLOBAL" ? "SANDBOX_GLOBAL_QUOTA_EXCEEDED" : "SANDBOX_QUOTA_EXCEEDED",
         message: err.message,
         maxEvents: err.maxEvents,
       },
-      { status: 429 },
+      { status: 429, headers: { "Cache-Control": "private, no-store", "Retry-After": "3600" } },
+    );
+  }
+
+  if (err instanceof PrivacyWithheldError) {
+    return NextResponse.json(
+      { error: "PRIVACY_WITHHELD", message: err.message },
+      { status: 403, headers: { "Cache-Control": "private, no-store" } },
     );
   }
 

@@ -2,7 +2,14 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ANAC_LICENCE, CUP_TAG_AS_OF_DATE } from "@/lib/constants";
+import {
+  ANAC_ATTRIBUTION,
+  ANAC_LICENCE,
+  CORRECTIONS_URL,
+  CUP_TAG_AS_OF_DATE,
+  METHODOLOGY_URL,
+  REPO_URL,
+} from "@/lib/constants";
 import { BuyerPatternsView } from "./BuyerPatternsView";
 import { LineageView } from "./LineageView";
 import { SessionControls, type ClientSessionState } from "./SessionControls";
@@ -177,10 +184,70 @@ export function WorkbenchClient() {
           <BuyerPatternsView
             onSelectCig={handleSelectCig}
             onFilterQueueByBuyer={handleFilterQueueByBuyer}
+            sessionView={session.canReadReviews}
           />
         )}
         {activeTab === "lineage" && <LineageView />}
       </main>
+
+      {/* CC BY-SA 4.0 attribution, corrections channel, and disclaimer */}
+      <footer className="mx-auto max-w-7xl px-4 pb-8 sm:px-6">
+        <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-[11px] leading-relaxed text-slate-600">
+          <p>
+            <span className="font-semibold text-slate-800">Data:</span> {ANAC_ATTRIBUTION.creator} ·{" "}
+            <a
+              href={ANAC_ATTRIBUTION.sourceUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-indigo-700 underline-offset-2 hover:underline"
+            >
+              dati.anticorruzione.it/opendata
+            </a>{" "}
+            · licensed{" "}
+            <a
+              href={ANAC_ATTRIBUTION.licenceUrl}
+              target="_blank"
+              rel="license noopener noreferrer"
+              className="text-indigo-700 underline-offset-2 hover:underline"
+            >
+              {ANAC_ATTRIBUTION.licenceName}
+            </a>
+            .
+          </p>
+          <p className="mt-1">
+            <span className="font-semibold text-slate-800">Changes made:</span>{" "}
+            {ANAC_ATTRIBUTION.modifications.join("; ")}. {ANAC_ATTRIBUTION.derivedLicenceNotice}
+          </p>
+          <p className="mt-1">
+            <a
+              href={METHODOLOGY_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-indigo-700 underline-offset-2 hover:underline"
+            >
+              Methodology
+            </a>{" "}
+            ·{" "}
+            <a
+              href={CORRECTIONS_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-indigo-700 underline-offset-2 hover:underline"
+            >
+              Report a data error or request a correction
+            </a>{" "}
+            ·{" "}
+            <a
+              href={REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-indigo-700 underline-offset-2 hover:underline"
+            >
+              Source code (MIT)
+            </a>
+          </p>
+        </div>
+      </footer>
 
       {/* View 4: Slide-Over Tender Evidence Drawer */}
       <TenderEvidenceDrawer

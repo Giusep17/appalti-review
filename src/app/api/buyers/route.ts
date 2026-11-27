@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
+import { resolveAuthFromRequest } from "@/lib/auth";
 import { handleApiError } from "@/lib/errors";
+import { cacheHeadersFor } from "@/lib/http-cache";
+import { privacyOptionsFor } from "@/lib/privacy";
 import { getRepository } from "@/lib/repository";
 import { BuyersQuerySchema } from "@/lib/review-workflow";
 
@@ -16,10 +19,21 @@ function searchParamsToObject(url: string): Record<string, string> {
 
 export async function GET(request: Request) {
   try {
+    const auth = resolveAuthFromRequest(request);
     const query = BuyersQuerySchema.parse(searchParamsToObject(request.url));
     const repo = getRepository();
-    const payload = await repo.queryBuyers(query);
-    return NextResponse.json(payload);
+    const privacy = privacyOptionsFor(auth);
+    const [payload, withheld] = await Promise.all([
+      repo.queryBuyers(query, privacy),
+      repo.getPrivacySummary(),
+    ]);
+    return NextResponse.json(
+      {
+        ...payload,
+        privacy: { naturalPersonFlagsWithheld: privacy.withholdNaturalPersonFlags, ...withheld },
+      },
+      { headers: cacheHeadersFor(auth) },
+    );
   } catch (err) {
     return handleApiError(err);
   }

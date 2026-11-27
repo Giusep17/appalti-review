@@ -22,6 +22,7 @@ import {
   type ReviewStatus,
   type TargetReviewStatus,
 } from "@/lib/review-workflow";
+import { CORRECTIONS_URL, methodologyUrlFor } from "@/lib/constants";
 import type { FlagEventDto, TenderDetailPayload } from "@/lib/types";
 import type { ClientSessionState } from "./SessionControls";
 
@@ -64,7 +65,8 @@ export function TenderEvidenceDrawer({
     const controller = new AbortController();
     let cancelled = false;
 
-    fetch(`/api/tenders/${encodeURIComponent(cig)}`, {
+    const viewParam = session.canReadReviews ? "?view=session" : "";
+    fetch(`/api/tenders/${encodeURIComponent(cig)}${viewParam}`, {
       cache: "no-store",
       signal: controller.signal,
     })
@@ -102,7 +104,7 @@ export function TenderEvidenceDrawer({
       cancelled = true;
       controller.abort();
     };
-  }, [cig, requestKey]);
+  }, [cig, requestKey, session.canReadReviews]);
 
   useEffect(() => {
     if (!cig) return;
@@ -694,6 +696,14 @@ export function TenderEvidenceDrawer({
                               {new Date(ev.createdAt).toLocaleString()} · {ev.actorLabel} ({ev.actorMode})
                             </span>
                           </div>
+                          {ev.snapshotId && (
+                            <div
+                              className="mt-0.5 font-mono text-[10px] text-slate-400"
+                              title="Data snapshot and rule version this disposition was made against"
+                            >
+                              judged on {ev.snapshotId} · {ev.ruleVersion}
+                            </div>
+                          )}
                           {ev.reasonCode && (
                             <div className="mt-1 font-medium text-slate-700">
                               {REASON_CODE_LABELS[ev.reasonCode as ReasonCode] ?? ev.reasonCode}
@@ -849,6 +859,26 @@ function FlagEventCard({
       <div className="mt-2.5 border-t border-slate-100 pt-2 text-[11px] leading-relaxed text-slate-600">
         <span className="font-semibold text-slate-700">Primary benign explanation:</span>{" "}
         {event.benignExplanation}
+      </div>
+
+      <div className="mt-2 flex flex-wrap items-center gap-3 text-[10px]">
+        <a
+          href={methodologyUrlFor(event.ruleId)}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="font-semibold text-indigo-700 underline-offset-2 hover:underline"
+        >
+          Methodology ↗
+        </a>
+        <a
+          href={`${CORRECTIONS_URL}${encodeURIComponent(event.cig)}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="font-semibold text-slate-600 underline-offset-2 hover:underline"
+        >
+          Report a data error or correction ↗
+        </a>
+        <span className="text-slate-400">Audit cue from public data — not a finding of wrongdoing.</span>
       </div>
     </div>
   );

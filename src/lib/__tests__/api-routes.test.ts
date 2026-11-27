@@ -7,13 +7,16 @@ import { GET as healthGet } from "@/app/api/health/route";
 import { GET as lineageGet } from "@/app/api/lineage/route";
 import { GET as queueGet } from "@/app/api/queue/route";
 import { GET as reviewsGet, POST as reviewsPost } from "@/app/api/reviews/route";
+import robots from "@/app/robots";
 import { GET as tenderDetailGet } from "@/app/api/tenders/[cig]/route";
 import { resetPasscodeRateLimiterForTests } from "@/lib/auth";
 import {
+  ANAC_ATTRIBUTION,
   ANALYTIC_CUTOFF_LABEL,
   ANAC_LICENCE,
   CUP_TAG_AS_OF_DATE,
   HIDDEN_RULE_IDS,
+  MAX_SANDBOX_EVENTS_GLOBAL,
   MAX_SANDBOX_EVENTS_PER_SCOPE,
   SANDBOX_RETENTION_DAYS,
 } from "@/lib/constants";
@@ -33,6 +36,7 @@ import {
   type ReviewStatus,
   type ReviewsQuery,
 } from "@/lib/review-workflow";
+import { isNaturalPersonFlagged, type PrivacyOptions } from "@/lib/privacy";
 import type {
   AppaltiRepository,
   BuyerD1PatternDto,
@@ -397,8 +401,13 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
     };
   }
 
-  private filterQueue(query: QueueQuery, scopeKey: string | null): QueueTenderItem[] {
+  private filterQueue(
+    query: QueueQuery,
+    scopeKey: string | null,
+    privacy?: PrivacyOptions,
+  ): QueueTenderItem[] {
     let rows = this.tenders.map((t) => this.attachCase(t, scopeKey));
+    if (privacy?.withholdNaturalPersonFlags) rows = rows.filter((r) => !isNaturalPersonFlagged(r));
     if (query.cohort !== "ALL") rows = rows.filter((r) => r.procBucket === query.cohort);
     if (query.preset === "COOCCURRENCE") rows = rows.filter((r) => r.totalTriageSignals >= 2);
     if (query.preset === "C3_C1") {
@@ -433,14 +442,27 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
     return { ok: true, tenderCount: this.tenders.length, artifactCount: 3 };
   }
 
-  async queryQueue(query: QueueQuery, scopeKey: string | null) {
-    const filtered = this.filterQueue(query, scopeKey);
+  async getPrivacySummary() {
+    return {
+      withheldFlaggedTenders: this.tenders.filter((t) => isNaturalPersonFlagged(t)).length,
+      withheldFlaggedPairs: this.pairPatterns.filter((p) => p.supplierIsNaturalPerson && p.isFlagged)
+        .length,
+    };
+  }
+
+  async queryQueue(query: QueueQuery, scopeKey: string | null, privacy?: PrivacyOptions) {
+    const filtered = this.filterQueue(query, scopeKey, privacy);
     const start = (query.page - 1) * query.pageSize;
     return { items: filtered.slice(start, start + query.pageSize), total: filtered.length };
   }
 
-  async exportQueueRows(query: QueueQuery, scopeKey: string | null, maxRows: number) {
-    return this.filterQueue(query, scopeKey).slice(0, maxRows);
+  async exportQueueRows(
+    query: QueueQuery,
+    scopeKey: string | null,
+    maxRows: number,
+    privacy?: PrivacyOptions,
+  ) {
+    return this.filterQueue(query, scopeKey, privacy).slice(0, maxRows);
   }
 
   async getTenderDetail(cig: string, scopeKey: string | null): Promise<TenderDetailPayload | null> {
@@ -472,7 +494,7 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
     };
   }
 
-  async queryBuyers(query: BuyersQuery): Promise<BuyersResponsePayload> {
+  async queryBuyers(query: BuyersQuery, privacy?: PrivacyOptions): Promise<BuyersResponsePayload> {
     if (query.tab === "d1") {
       const items = query.flaggedOnly
         ? this.d1Patterns.filter((d) => d.isBuyerBunchingFlagged)
@@ -490,6 +512,9 @@ class InMemoryAppaltiRepository implements AppaltiRepository {
     }
     const fam = query.tab === "d2" ? "D2" : "D3";
     let items = this.pairPatterns.filter((p) => p.patternFamily === fam);
+    if (privacy?.withholdNaturalPersonFlags) {
+      items = items.filter((p) => !(p.supplierIsNaturalPerson && p.isFlagged));
+    }
     if (query.tab === "d2" && query.flaggedOnly) {
       items = items.filter((p) => p.isFlagged);
     }
@@ -1039,5 +1064,227 @@ describe("M4 hardened API route handlers", () => {
 
     const health = await (await healthGet()).json();
     expect(health.status).toBe("ok");
+  });
+});
+
+describe("Pre-deploy hardening: privacy withholding, CDN caching, global sandbox cap, snapshot binding", () => {
+  function addNaturalPersonFlaggedTender(): void {
+    const base = repo.tenders.find((t) => t.cig === "B0ACFF0E40")!;
+    repo.tenders.push({
+      ...base,
+      cig: "B0NP000001",
+      primarySupplierKey: "PERSON_abcdef0123",
+      primarySupplierName: "[SOLE TRADER — REDACTED]",
+      hasNaturalPersonWinner: true,
+      totalTriageSignals: 1,
+      reviewCase: null,
+    });
+    const d3 = repo.pairPatterns.find((p) => p.patternFamily === "D3")!;
+    repo.pairPatterns.push({
+      ...d3,
+      supplierKey: "PERSON_abcdef0123",
+      supplierName: "[SOLE TRADER — REDACTED]",
+      supplierIsNaturalPerson: true,
+      isFlagged: true,
+      cigs: ["B0NP000001"],
+      flaggedCigs: ["B0NP000001"],
+    });
+  }
+
+  it("withholds natural-person flagged tenders and pairs from public and sandbox views, with a count", async () => {
+    const before = await repo.getPrivacySummary();
+    addNaturalPersonFlaggedTender();
+
+    const pub = await (await queueGet(new Request("http://localhost/api/queue"))).json();
+    expect(pub.items.some((t: QueueTenderItem) => t.cig === "B0NP000001")).toBe(false);
+    expect(pub.items.some((t: QueueTenderItem) => isNaturalPersonFlagged(t))).toBe(false);
+    expect(pub.privacy).toEqual({
+      naturalPersonFlagsWithheld: true,
+      withheldFlaggedTenders: before.withheldFlaggedTenders + 1,
+      withheldFlaggedPairs: before.withheldFlaggedPairs + 1,
+    });
+
+    const pubCsv = await (await exportCsvGet(new Request("http://localhost/api/export.csv"))).text();
+    expect(pubCsv).not.toContain("B0NP000001");
+    expect(pubCsv).toContain("https://creativecommons.org/licenses/by-sa/4.0/");
+    expect(pubCsv).toContain("https://dati.anticorruzione.it/opendata");
+
+    const pubDetail = await tenderDetailGet(new Request("http://localhost/api/tenders/B0NP000001"), {
+      params: Promise.resolve({ cig: "B0NP000001" }),
+    });
+    expect(pubDetail.status).toBe(403);
+    expect((await pubDetail.json()).error).toBe("PRIVACY_WITHHELD");
+
+    const pubD3 = await (await buyersGet(new Request("http://localhost/api/buyers?tab=d3"))).json();
+    expect(pubD3.pairItems.some((p: BuyerSupplierPatternDto) => p.supplierIsNaturalPerson)).toBe(false);
+
+    // Sandbox sessions are open to anyone, so they are treated like the public view
+    const sb = await authPost(
+      new Request("http://localhost/api/auth/session", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "sandbox" }),
+      }),
+    );
+    const sbCookie = (sb.headers.get("set-cookie") ?? "").match(/appalti_sandbox_session=[^;]+/)![0];
+    const sbQueue = await (
+      await queueGet(new Request("http://localhost/api/queue", { headers: { cookie: sbCookie } }))
+    ).json();
+    expect(sbQueue.items.some((t: QueueTenderItem) => t.cig === "B0NP000001")).toBe(false);
+
+    // Official reviewers see everything
+    const official = await (
+      await queueGet(
+        new Request("http://localhost/api/queue", { headers: { "x-reviewer-passcode": STRONG_PASSCODE } }),
+      )
+    ).json();
+    expect(official.items.some((t: QueueTenderItem) => t.cig === "B0NP000001")).toBe(true);
+    expect(official.privacy.naturalPersonFlagsWithheld).toBe(false);
+    const officialDetail = await tenderDetailGet(
+      new Request("http://localhost/api/tenders/B0NP000001", {
+        headers: { "x-reviewer-passcode": STRONG_PASSCODE },
+      }),
+      { params: Promise.resolve({ cig: "B0NP000001" }) },
+    );
+    expect(officialDetail.status).toBe(200);
+
+    const lin = await (await lineageGet()).json();
+    expect(lin.privacy.withheldFlaggedTenders).toBe(before.withheldFlaggedTenders + 1);
+  });
+
+  it("lets the CDN cache anonymous reads but never session responses", async () => {
+    const pub = await queueGet(new Request("http://localhost/api/queue"));
+    expect(pub.headers.get("cache-control")).toBe("public, s-maxage=3600, stale-while-revalidate=86400");
+    expect(pub.headers.get("vary")).toContain("Cookie");
+
+    const pubDetail = await tenderDetailGet(new Request("http://localhost/api/tenders/B0ACFF0E40"), {
+      params: Promise.resolve({ cig: "B0ACFF0E40" }),
+    });
+    expect(pubDetail.headers.get("cache-control")).toContain("s-maxage=3600");
+
+    const pubBuyers = await buyersGet(new Request("http://localhost/api/buyers?tab=d1"));
+    expect(pubBuyers.headers.get("cache-control")).toContain("public");
+
+    const sb = await authPost(
+      new Request("http://localhost/api/auth/session", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "sandbox" }),
+      }),
+    );
+    const sbCookie = (sb.headers.get("set-cookie") ?? "").match(/appalti_sandbox_session=[^;]+/)![0];
+    for (const res of [
+      await queueGet(new Request("http://localhost/api/queue?view=session", { headers: { cookie: sbCookie } })),
+      await tenderDetailGet(
+        new Request("http://localhost/api/tenders/B0ACFF0E40?view=session", { headers: { cookie: sbCookie } }),
+        { params: Promise.resolve({ cig: "B0ACFF0E40" }) },
+      ),
+      await buyersGet(new Request("http://localhost/api/buyers?tab=d1&view=session", { headers: { cookie: sbCookie } })),
+      await reviewsGet(new Request("http://localhost/api/reviews", { headers: { cookie: sbCookie } })),
+      await exportCsvGet(new Request("http://localhost/api/export.csv", { headers: { cookie: sbCookie } })),
+    ]) {
+      expect(res.headers.get("cache-control")).toBe("private, no-store");
+    }
+
+    expect((await lineageGet()).headers.get("cache-control")).toContain("public");
+    expect((await healthGet()).headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("caps total sandbox rows globally (429) after an opportunistic purge", async () => {
+    const sb = await authPost(
+      new Request("http://localhost/api/auth/session", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "sandbox" }),
+      }),
+    );
+    const sbCookie = (sb.headers.get("set-cookie") ?? "").match(/appalti_sandbox_session=[^;]+/)![0];
+
+    const tx = {
+      $queryRawUnsafe: vi.fn().mockResolvedValue([{ locked: 1 }]),
+      reviewEvent: {
+        count: vi.fn(async ({ where }: { where: { scopeKey: unknown } }) =>
+          typeof where.scopeKey === "string" ? 3 : MAX_SANDBOX_EVENTS_GLOBAL,
+        ),
+        create: vi.fn(),
+      },
+      reviewCase: { findUnique: vi.fn(), create: vi.fn(), updateMany: vi.fn() },
+    };
+    const prismaMock = {
+      triageTender: { findUnique: vi.fn().mockResolvedValue({ cig: "B0ACFF0E40" }) },
+      metadataArtifact: { findUnique: vi.fn().mockResolvedValue(null) },
+      reviewEvent: {
+        count: vi.fn().mockResolvedValue(MAX_SANDBOX_EVENTS_GLOBAL),
+        deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+      },
+      reviewCase: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
+      $transaction: vi.fn(async (fn: (t: unknown) => Promise<unknown>) => fn(tx)),
+    } as unknown as PrismaClient;
+    setRepositoryForTests(new PrismaAppaltiRepository(prismaMock));
+
+    const res = await reviewsPost(
+      new Request("http://localhost/api/reviews", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: sbCookie },
+        body: JSON.stringify({ cig: "B0ACFF0E40", toStatus: "UNDER_REVIEW" }),
+      }),
+    );
+    expect(res.status).toBe(429);
+    expect((await res.json()).error).toBe("SANDBOX_GLOBAL_QUOTA_EXCEEDED");
+    expect(
+      (prismaMock as unknown as { reviewEvent: { deleteMany: ReturnType<typeof vi.fn> } }).reviewEvent
+        .deleteMany,
+    ).toHaveBeenCalledTimes(1);
+    expect(tx.$queryRawUnsafe).toHaveBeenCalledWith(expect.stringContaining("pg_advisory_xact_lock"));
+    expect(tx.reviewEvent.create).not.toHaveBeenCalled();
+  });
+
+  it("binds each review case and audit event to the seeded snapshot and rule version", async () => {
+    const binding = { snapshot_id: "lombardia-2024_01..2024_12@2026-11-27T00:00:00Z", rule_version: "rules-v1.3@x" };
+    const tx = {
+      reviewCase: {
+        findUnique: vi.fn().mockResolvedValue(null),
+        create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({
+          ...data,
+          id: "rc_1",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        })),
+      },
+      reviewEvent: {
+        create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({
+          ...data,
+          id: "ev_1",
+          createdAt: new Date(),
+        })),
+      },
+    };
+    const prismaMock = {
+      triageTender: { findUnique: vi.fn().mockResolvedValue({ cig: "B0ACFF0E40" }) },
+      metadataArtifact: { findUnique: vi.fn().mockResolvedValue({ payloadJson: binding }) },
+      $transaction: vi.fn(async (fn: (t: unknown) => Promise<unknown>) => fn(tx)),
+    } as unknown as PrismaClient;
+    setRepositoryForTests(new PrismaAppaltiRepository(prismaMock));
+
+    const res = await reviewsPost(
+      new Request("http://localhost/api/reviews", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-reviewer-passcode": STRONG_PASSCODE },
+        body: JSON.stringify({ cig: "B0ACFF0E40", toStatus: "UNDER_REVIEW" }),
+      }),
+    );
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body.event.snapshotId).toBe(binding.snapshot_id);
+    expect(body.event.ruleVersion).toBe(binding.rule_version);
+    expect(tx.reviewCase.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ snapshotId: binding.snapshot_id }) }),
+    );
+  });
+
+  it("asks crawlers not to index the workbench", () => {
+    expect(robots().rules).toEqual([{ userAgent: "*", disallow: "/" }]);
+    expect(ANAC_ATTRIBUTION.licenceUrl).toBe("https://creativecommons.org/licenses/by-sa/4.0/");
+    expect(ANAC_ATTRIBUTION.modifications.length).toBeGreaterThanOrEqual(3);
   });
 });

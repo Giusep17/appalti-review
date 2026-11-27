@@ -16,7 +16,7 @@ export async function GET() {
       licence: ANAC_LICENCE,
       analyticCutoff: ANALYTIC_CUTOFF_LABEL,
       cupTagAsOfDate: CUP_TAG_AS_OF_DATE,
-    });
+    }, { headers: { "Cache-Control": "no-store" } });
   } catch (err) {
     return handleApiError(err);
   }
